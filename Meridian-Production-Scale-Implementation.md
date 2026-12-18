@@ -186,7 +186,7 @@ module "vpc" {
 
 prod-apps primary subnet example (illustrative child allocations from 10.20.0.0/16): public 10.20.0.0/24, .1.0/24, .2.0/24; intra .3.0/24, .4.0/24, .5.0/24; database 10.20.8.0/22, .12.0/22, .16.0/22; app 10.20.32.0/19, .64.0/19, .96.0/19. Derive these from the IPAM-assigned VPC CIDR using `cidrsubnet` or a reviewed subnet allocator, then test non-overlap and AZ mapping. Do not copy these literals into every account.
 
-TGW domains: rt-prod (prod-apps, prod-payments, data-lake, shared-services); rt-nonprod (dev, staging, perf, shared-services); rt-shared (network-hub inspection/DNS). TGW peering connects Regions for replication/DR. prod-apps→prod-payments is named service ports only, enforced by SG, Network Firewall and application auth.
+TGW route domains are split into rt-prod-apps, rt-prod-payments, rt-data, rt-nonprod, rt-inspection and rt-network-services. TGW peering connects Regions for replication/DR, but peering does not imply transitive routing. prod-apps→prod-payments is denied by default and opened only through explicit routes, Network Firewall, security groups and application authorization.
 
 **Route policy input**
 
@@ -1306,7 +1306,9 @@ Do not model one attachment as having two route-table associations.
 
 | TGW table | Associated attachments | Installed routes | Intended reachability |
 |---|---|---|---|
-| rt-prod | prod-apps, prod-payments, data-lake, platform-prod | Approved prod/data/platform-prod and corporate prefixes | Production only; no non-prod |
+| rt-prod-apps | prod-apps, platform-prod | Approved apps and platform-prod prefixes | Apps production only; no payments/data/non-prod by default |
+| rt-prod-payments | prod-payments | Approved processor and narrowly scoped app-to-payment service prefixes | PCI/payment boundary; default deny |
+| rt-data | data-lake | Approved producer prefixes and data service endpoints | Data services only; no broad transit |
 | rt-nonprod | dev, staging, perf, platform-nonprod | Approved non-prod/platform-nonprod and corporate prefixes | Non-production only; no prod |
 | rt-inspection | Inspection VPC | Spoke return prefixes and static inspection/default routes | Controlled inspection/egress |
 | rt-network-services | network-hub | Only Resolver/inspection/operations prefixes | Network services, not unrestricted transit |
@@ -1329,9 +1331,24 @@ resource "aws_ec2_transit_gateway" "regional" {
   tags = { Name = format("meridian-%s", var.aws_region), Environment = "network" }
 }
 
-resource "aws_ec2_transit_gateway_route_table" "prod" {
+resource "aws_ec2_transit_gateway_route_table" "prod_apps" {
   transit_gateway_id = aws_ec2_transit_gateway.regional.id
-  tags = { Name = "rt-prod" }
+  tags = { Name = "rt-prod-apps" }
+}
+
+resource "aws_ec2_transit_gateway_route_table" "prod_payments" {
+  transit_gateway_id = aws_ec2_transit_gateway.regional.id
+  tags = { Name = "rt-prod-payments" }
+}
+
+resource "aws_ec2_transit_gateway_route_table" "data" {
+  transit_gateway_id = aws_ec2_transit_gateway.regional.id
+  tags = { Name = "rt-data" }
+}
+
+resource "aws_ec2_transit_gateway_route_table" "network_services" {
+  transit_gateway_id = aws_ec2_transit_gateway.regional.id
+  tags = { Name = "rt-network-services" }
 }
 
 resource "aws_ec2_transit_gateway_route_table" "nonprod" {
