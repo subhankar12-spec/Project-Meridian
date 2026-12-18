@@ -32,7 +32,7 @@ This is the build order. Follow it from top to bottom; do not jump straight to E
 |---:|---|---|---|
 | 0 | Confirm requirements and architecture decisions | [Scale contract and PDF reconciliation](#1-scale-contract), [planning phase](Phase-0-Project-Planning-and-Requirements.md) | Inventories, assumptions, owners and unresolved ADRs are recorded |
 | 1 | AWS Organization, Control Tower, account vending and account baseline | [Sections 2–4](#2-organization-and-account-inventory), [implementation increment 1](#18-implementation-increment-1--organizations-control-tower-aft-and-account-baseline) | Account/OU model and preventive-control tests are approved |
-| 2 | Human identity, workload identity and security services | [Identity and security](#4-identity-and-security), [baseline ownership](#189-baseline-ownership--what-runs-where) | Access matrix, logging, KMS and least-privilege contracts are defined |
+| 2 | Human identity, workload identity and security services | [Identity and security](#4-identity-and-security), [baseline ownership](#186-baseline-ownership--what-runs-where) | Access matrix, logging, KMS and least-privilege contracts are defined |
 | 3 | Terraform/Terragrunt state and repository foundations | [Terraform state and repository](#6-terraform-state-and-repository), [static validation](#14-static-validation-only) | State isolation, locking, role boundaries and CI validation design are reviewed |
 | 4 | IPAM, VPCs, subnets, Transit Gateway, inspection and DNS | [Network foundation](#19-network-foundation--ipam-vpcs-transit-gateway-and-inspection) | CIDR, AZ, route, isolation and DNS tests pass statically |
 | 5 | EKS fleet, access, add-ons, Pod Identity, Karpenter and workload boundaries | [EKS foundation](#20-eks-foundation--cluster-fleet-identity-compute-and-operations) | Eight-cluster inventory, capacity, identity, security and upgrade contracts are reviewed |
@@ -1675,7 +1675,7 @@ Retain plan, route diff, attachment IDs, policy diff, approvers, validation outp
 
 1. Confirm the eight-cluster fleet, account placement and owners in [20.1](#201-cluster-fleet-and-ownership).
 2. Pin supported Kubernetes and add-on versions in [20.2](#202-version-and-release-policy).
-3. Configure the private control plane, encryption and access entries in [20.3](#203-eks-cluster-control-plane--private-api-encryption-and-access-entries).
+3. Configure the private control plane, encryption and access entries in [20.3](#203-cluster-control-plane--private-api-encryption-and-access-entries).
 4. Add and pin core EKS add-ons in [20.4](#204-eks-add-ons-and-vpc-cni).
 5. Establish least-privilege workload identity with Pod Identity in [20.5](#205-workload-identity--eks-pod-identity).
 6. Configure Karpenter roles, queue, NodePools, NodeClasses and disruption policy in [20.6](#206-karpenter-architecture-and-bootstrap).
