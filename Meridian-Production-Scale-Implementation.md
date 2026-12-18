@@ -684,3 +684,398 @@ Pin providers, modules, Helm charts, base-image digests and GitHub Actions full 
 - [HashiCorp S3 backend](https://developer.hashicorp.com/terraform/language/backend/s3) and [AWS backend guidance](https://docs.aws.amazon.com/prescriptive-guidance/latest/terraform-aws-provider-best-practices/backend.html)
 
 **Status:** corrected implementation reference only; not a deployable infrastructure repository or proof of production readiness. The next code-bearing increment should be the organization/AFT control plane and 00-baseline/10-network layers, with static tests and mocked policy/plan checks only.
+
+## 18. Implementation increment 1 — Organizations, Control Tower, AFT and account baseline
+
+This increment turns the landing-zone design into a reviewable implementation contract. It is no-deploy: code and plans may be authored and statically checked, but no organization, account, OU, policy, role, trail or resource is to be created or changed.
+
+### 18.1 Architecture decisions before account vending
+
+The PDF names these 12 core accounts:
+
+| OU | Account | Responsibility | Provisioning path |
+|---|---|---|---|
+| Root | meridian-management | Billing, Organizations, Control Tower management | Organization management account; not vended by AFT |
+| Security | security-audit | Security delegated administration and audit | Control Tower Audit account |
+| Security | log-archive | Central organization logs and immutable retention | Control Tower Log Archive account |
+| Security | backup-vault | Isolated cross-account/cross-Region recovery vault | AFT after landing zone |
+| Infrastructure | network-hub | IPAM, TGW, Network Firewall, Resolver | AFT |
+| Infrastructure | shared-services | ECR, runners, Argo hubs, Grafana, Terraform CI roles | AFT |
+| Workloads-NonProd | dev | Development | AFT |
+| Workloads-NonProd | staging | Production-shaped release rehearsal | AFT |
+| Workloads-NonProd | perf | 50–100% production load/chaos tests | AFT |
+| Workloads-Prod | prod-apps | Non-payment commerce workloads | AFT |
+| Workloads-Prod | prod-payments | PCI-scoped payment/wallet/refund workloads | AFT |
+| Data | data-lake | S3, Glue, Athena, Redshift Serverless | AFT |
+
+The PDF also specifies 14 squad sandbox accounts, each with a USD 300 monthly budget cap and idle closure automation. These are AFT-vended accounts under a Sandbox OU, not 14 shared namespaces.
+
+**AFT management account decision:** current AWS guidance requires a dedicated AFT management account and strongly recommends a separate AFT OU. This account is not named in the PDF inventory. Record an ADR gate: provision a dedicated aft-management account under an AFT OU, or obtain explicit architecture/security approval for another supported placement. Do not silently fold AFT into shared-services or the organization management account. If accepted, the known count becomes 13 named core accounts plus 14 sandboxes; the PDF's “about 14” headline and two unnamed accounts still require reconciliation.
+
+**Control Tower account mapping:** security-audit and log-archive are the Audit and Log Archive accounts selected when the landing zone is created. They are not ordinary AFT requests after the fact. The organization management account is also not vended by AFT. Do not let AFT customizations modify Control Tower-managed resources.
+
+**Home Region decision:** the PDF uses us-east-1 as primary and us-west-2 as DR. Set the Control Tower home Region to us-east-1 only after confirming residency, support and operational requirements. Control Tower home Region cannot be changed after landing-zone setup. Extend governance to us-west-2 before vending production DR accounts. The home Region is a governance choice, not a claim that all AWS services or control-plane resources are regionalized there.
+
+### 18.2 Target OU tree and ownership
+
+~~~text
+Root (meridian-management)
+├── Security
+│   ├── security-audit
+│   ├── log-archive
+│   └── backup-vault
+├── Infrastructure
+│   ├── network-hub
+│   └── shared-services
+├── Workloads-NonProd
+│   ├── dev
+│   ├── staging
+│   └── perf
+├── Workloads-Prod
+│   ├── prod-apps
+│   └── prod-payments
+├── Data
+│   └── data-lake
+├── Sandbox
+│   └── sandbox-<squad> x 14
+├── AFT
+│   └── aft-management                 # ADR pending
+├── PolicyStaging
+│   └── disposable policy test account
+└── Suspended
+    └── retired accounts only
+~~~
+
+PolicyStaging is a test boundary for preventive controls. Do not move production accounts into it. Suspended is an OU, not an account; retired accounts move there only after approved decommissioning.
+
+### 18.3 Control Tower bootstrap sequence
+
+The management-account bootstrap is a one-time, high-privilege operation and is not part of an ordinary workload Terraform pipeline.
+
+1. Establish the organization management account with root email ownership, MFA, billing contacts and tightly controlled break-glass.
+2. Enable AWS Organizations all-features mode and confirm trusted-access prerequisites.
+3. Create or select the Audit and Log Archive accounts using the PDF names and unique controlled email aliases.
+4. Enable Control Tower in us-east-1; govern us-west-2 as an additional Region.
+5. Configure the Security OU, log retention and organization CloudTrail. Preserve Control Tower-managed buckets, roles, trails and Config resources; never recreate or mutate them from an account baseline module.
+6. Create the remaining OUs: Infrastructure, Workloads-NonProd, Workloads-Prod, Data, Sandbox, AFT, PolicyStaging and Suspended.
+7. Enable Control Tower baselines and mandatory controls for each OU before placing production accounts in it.
+8. Register/enroll existing accounts only through the supported Control Tower process; remediate drift before AFT customizations.
+9. Verify centralized CloudTrail delivery, Config recording, audit access and account enrollment before continuing.
+
+Control Tower creates and owns foundational resources. Terraform manages customer-owned extensions around them, not the Control Tower-managed resources. This prevents drift and accidental breakage.
+
+### 18.4 AFT management-plane design
+
+AFT is a separate account-provisioning control plane, not a Terraform module to run from every workload account.
+
+**Repository contracts**
+
+| Repository | Contents | Change trigger |
+|---|---|---|
+| aft-account-request | One Terraform module call per account request | Reviewed Git push starts account request pipeline |
+| aft-global-customizations | Baseline applied to all AFT-managed accounts | AFT global customization pipeline |
+| aft-account-customizations | Named templates: prod, nonprod, payments, data, sandbox | Template selected in account request |
+| aft-account-provisioning-customizations | Provisioning-time integrations requiring the AFT provisioning framework | AFT provisioning stage |
+
+The AFT management account hosts orchestration, pipelines, state and supporting services. AFT supports Terraform Community Edition, HCP Terraform and Terraform Enterprise; choose one explicitly and pin the tested Terraform/AFT combination. This reference uses GitHub as VCS because the project is already managed in GitHub; configure AFT's GitHub integration using its supported interface. Do not assume GitHub Actions replaces AFT's account-vending pipelines.
+
+**AFT deployment contract**
+
+- Deploy the official AWS-maintained AFT module from the AWS AFT repository at a reviewed immutable release/tag.
+- Keep the full module input contract in the AFT deployment root; do not copy a guessed minimal module block into a workload stack.
+- Record AFT release, Terraform distribution/version, VCS provider, repository names, home Region, feature flags, VPC choice, KMS settings and CodeBuild compute choice in a compatibility record.
+- Use a dedicated execution role and state backend for AFT. Only the protected landing-zone pipeline may assume the highly privileged installation role.
+- Configure pipeline notifications and failure routing to platform/security owners.
+- Protect account-request branches with required review, CODEOWNERS, status checks and no direct pushes.
+- Treat account email, account name and OU as immutable provisioning inputs once submitted. Changes require a migration/exception process.
+
+**Account-request example**
+
+This is the AFT account-request repository shape documented by AWS. The local module path is supplied by the AFT repository; this is not a custom module invented by Meridian.
+
+~~~hcl
+module "prod_apps" {
+  source = "./modules/aft-account-request"
+
+  control_tower_parameters = {
+    AccountEmail              = "aws-prod-apps@example.com"
+    AccountName               = "meridian-prod-apps"
+    ManagedOrganizationalUnit = "Workloads-Prod"
+    SSOUserEmail              = "cloud-admin@example.com"
+    SSOUserFirstName          = "Platform"
+    SSOUserLastName           = "Team"
+  }
+
+  account_tags = {
+    environment = "prod"
+    owner        = "platform"
+    cost-center  = "cc-1001"
+    data-class   = "confidential"
+  }
+
+  change_management_parameters = {
+    change_reason       = "Create the non-payment production workload account"
+    change_requested_by = "platform-team"
+  }
+
+  custom_fields = {
+    environment  = "prod"
+    data_class   = "confidential"
+    pci_scope    = "false"
+    primary_region = "us-east-1"
+    dr_region      = "us-west-2"
+  }
+
+  account_customizations_name = "prod"
+}
+~~~
+
+For payments, use a unique root email, AccountName meridian-prod-payments, ManagedOrganizationalUnit Workloads-Prod, data-class restricted, pci_scope true and account_customizations_name payments. For non-production accounts use the corresponding OU and template. Never reuse one root email for multiple AWS accounts.
+
+**AFT request review rules**
+
+- Module names must be unique per request.
+- Account email must be unique and owned by the organization.
+- OU name must match a provisioned OU with its Control Tower baseline enabled.
+- Customization name must match an existing folder in the account-customizations repository.
+- Tags and custom fields must pass schema/policy tests before merge.
+- Payments requests require Security and PCI owner approval.
+- Sandbox requests require a named squad owner and USD 300/month budget policy.
+- Account vending is queued by AFT; merge does not mean the account is immediately ready.
+
+### 18.5 AFT customization repository layout
+
+The account customization folder name must match account_customizations_name. Terraform configuration belongs under the named folder's terraform directory; API helper scripts belong under the documented helper directories.
+
+~~~text
+aft-global-customizations/
+├── README.md
+└── terraform/
+    ├── providers.tf.jinja
+    ├── backend.tf.jinja
+    ├── account-baseline.tf
+    ├── account-alias.tf
+    ├── ebs-encryption.tf
+    ├── s3-public-access-block.tf
+    ├── access-analyzer.tf
+    └── budget.tf
+
+aft-account-customizations/
+├── README.md
+├── prod/
+│   ├── terraform/
+│   │   ├── providers.tf.jinja
+│   │   ├── backend.tf.jinja
+│   │   └── prod-controls.tf
+│   └── api_helpers/
+├── payments/
+│   ├── terraform/
+│   │   ├── providers.tf.jinja
+│   │   ├── backend.tf.jinja
+│   │   └── pci-controls.tf
+│   └── api_helpers/
+├── nonprod/
+│   └── terraform/
+├── data/
+│   └── terraform/
+└── sandbox/
+    ├── terraform/
+    └── api_helpers/
+
+aft-account-provisioning-customizations/
+└── README.md
+~~~
+
+This is the structure of repositories consumed by AFT. The project keeps the implementation reference in this Markdown guide as requested; the tree is an implementation target, not a claim that these repository files already exist.
+
+### 18.6 Baseline ownership — what runs where
+
+Do not implement every baseline control in every account. Separate organization-level controls from account-local controls.
+
+| Control | Owner / deployment scope | Implementation rule |
+|---|---|---|
+| Organization CloudTrail | Control Tower management + Log Archive | Use the Control Tower organization trail; verify all Regions, management events, log-file validation and delivery. Do not create a competing trail in every account. |
+| AWS Config recorder and delivery | Control Tower + member accounts | Preserve Control Tower-managed recorders/delivery channels. Deploy organization conformance packs/rules from the supported delegated administrator/management account path. |
+| PCI DSS Config conformance pack | Security delegated admin, organization scope with explicit target OUs | Apply to payments and formally designated PCI scope; record target scope and exceptions rather than implying every sandbox is PCI. |
+| GuardDuty | Security delegated admin; all governed accounts/Regions | Organization auto-enable; central findings and delegated administration. |
+| Security Hub | Security delegated admin; all governed accounts/Regions | Central configuration policy and standards; report findings centrally. |
+| Inspector | Security delegated admin; EC2/ECR/Lambda coverage as applicable | Central delegated admin and auto-enable for supported member accounts. |
+| Macie | Security delegated admin; data-lake and approved sensitive-data accounts | Do not enable broad discovery in every account without data scope, cost and findings ownership. |
+| EBS encryption by default | Every account/Region | Account-local baseline; use approved KMS key policy where customer-managed encryption is required. |
+| S3 account-level Block Public Access | Every account | Enable all four account-level block settings; exceptions require security review. |
+| IAM Access Analyzer | Organization/security delegated admin plus regional analyzers | Organization analyzer for external access; verify findings aggregation and archive rules. |
+| Default VPC removal | Every governed account/Region | Explicit cleanup job/module after enrollment; inventory dependencies and never delete a VPC containing workloads. |
+| Account alias, budgets and tags | Every account | Deterministic alias, monthly budget and required owner/environment/cost/data tags. |
+| Tag policies | Organizations management account | Attach to intended OUs; tag policies standardize supported tag keys/values but do not replace IAM authorization. |
+
+**Important correction to the PDF's shorthand:** Control Tower already manages foundational CloudTrail and Config resources. AFT global customizations should verify/extend those controls, not create duplicate recorders, trails or delivery channels. PCI conformance packs must be scoped deliberately. Macie is targeted to data accounts as the PDF states.
+
+### 18.7 Account-local baseline Terraform examples
+
+These resources are appropriate for a global AFT customization when their provider context is the current member account. Pin the AWS provider in the actual repository and test the exact schema before use.
+
+**EBS encryption by default**
+
+~~~hcl
+resource "aws_ebs_encryption_by_default" "this" {
+  enabled = true
+}
+
+resource "aws_ebs_default_kms_key" "this" {
+  key_arn = var.ebs_default_kms_key_arn
+}
+~~~
+
+The KMS key must exist in the same Region and its key policy must permit EBS use. If the architecture chooses the AWS-managed EBS key, omit the customer-key resource rather than passing an empty ARN.
+
+**S3 account-level public access block**
+
+~~~hcl
+resource "aws_s3_account_public_access_block" "this" {
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+~~~
+
+**IAM Access Analyzer**
+
+~~~hcl
+resource "aws_accessanalyzer_analyzer" "account" {
+  analyzer_name = format("meridian-%s-%s", var.account_name, var.aws_region)
+  type          = "ACCOUNT"
+  region        = var.aws_region
+}
+~~~
+
+An organization-level analyzer is created in the delegated security account with organization scope. Do not confuse the account analyzer example with the organization analyzer or create multiple analyzers of the same type in one Region.
+
+**Account alias**
+
+~~~hcl
+resource "aws_iam_account_alias" "this" {
+  account_alias = format("meridian-%s", var.account_name)
+}
+~~~
+
+**Budget baseline**
+
+~~~hcl
+resource "aws_budgets_budget" "monthly" {
+  name         = format("meridian-monthly-%s", var.account_name)
+  budget_type  = "COST"
+  limit_amount = var.monthly_budget_usd
+  limit_unit   = "USD"
+  time_unit    = "MONTHLY"
+
+  notification {
+    comparison_operator        = "GREATER_THAN"
+    threshold                  = 80
+    threshold_type             = "PERCENTAGE"
+    notification_type          = "ACTUAL"
+    subscriber_email_addresses = var.budget_alert_emails
+  }
+
+  notification {
+    comparison_operator        = "GREATER_THAN"
+    threshold                  = 100
+    threshold_type             = "PERCENTAGE"
+    notification_type          = "FORECASTED"
+    subscriber_email_addresses = var.budget_alert_emails
+  }
+}
+~~~
+
+Budget notification recipients must be controlled distribution lists, not individual engineers. Sandbox accounts use monthly_budget_usd = 300; production limits come from the approved FinOps model.
+
+### 18.8 Central security configuration contract
+
+The security delegated administrator owns organization-wide findings and policies. The implementation must configure and test:
+
+1. Register security-audit as delegated administrator for GuardDuty, Security Hub, Inspector, Macie and Access Analyzer where supported.
+2. Enable organization auto-enrollment for new accounts and approved Regions.
+3. Aggregate findings into the security account; configure EventBridge routing to the incident/security workflow.
+4. Configure AWS Config organization conformance packs and managed rules through the supported organization deployment mechanism.
+5. Enable Macie only for data-lake and formally approved sensitive-data accounts; configure classification jobs, exclusions, findings retention and cost controls.
+6. Define Security Hub standards and control exceptions with owner, rationale, expiry and compensating control.
+7. Verify member-account removal/re-enrollment and delegated-admin recovery procedures.
+
+AFT account-local customizations do not replace organization delegated-admin configuration. Keep those responsibilities in separate state and role boundaries.
+
+### 18.9 SCP and Control Tower preventive-control rollout
+
+Do not attach the PDF's Region-deny SCP or security-protection SCP directly to production. The sample NotAction list is a starting policy idea, not a validated allowlist; missing global/service-linked actions can break account provisioning, Control Tower, security services or recovery.
+
+1. Start with Control Tower preventive controls wherever a managed control expresses the requirement.
+2. Store custom SCP JSON in version control and validate JSON syntax, IAM action names, policy size and simulator test cases.
+3. Create a disposable PolicyStaging OU with test accounts and the same enabled Control Tower baselines as the target OU.
+4. Test allowed and denied operations for workload roles, platform break-glass, Control Tower service roles, AFT execution roles and AWS service-linked roles.
+5. Verify global services and both us-east-1 and us-west-2; test account vending, Config, GuardDuty, Security Hub, Backup, KMS, Route 53, CloudFront, support and billing workflows.
+6. Require Security and Cloud Platform approval plus rollback procedure before attaching an SCP to a production OU.
+7. Keep emergency recovery roles explicitly considered; do not add broad principal exemptions that bypass the guardrail.
+
+An SCP does not grant permissions; it sets the maximum permissions available to principals in member accounts. It does not restrict principals in the organization management account. Never use an SCP as a substitute for least-privilege IAM.
+
+### 18.10 No-deploy execution and test workflow
+
+Allowed local/CI workflow for this increment. It does not authenticate to AWS and contains no apply command.
+
+~~~bash
+# Format and syntax-check Terraform in the AFT deployment and request repositories
+terraform fmt -check -recursive
+terraform -chdir=organization/aft-bootstrap init -backend=false
+terraform -chdir=organization/aft-bootstrap validate
+
+# Validate account request syntax after checking out the pinned AFT repository
+terraform -chdir=aft-account-request init -backend=false
+terraform -chdir=aft-account-request validate
+
+# Validate JSON policy syntax and run policy tests
+find policies/scp -name '*.json' -print0 | xargs -0 -n1 jq -e .
+# Run IAM Access Analyzer policy validation / Parliament / OPA tests in CI.
+
+# Static security checks
+checkov -d organization --framework terraform
+tflint --recursive
+~~~
+
+AFT account requests and customizations rely on AFT-generated repository context/templates, so standalone terraform validate may require the exact AFT module checkout and generated provider/backend templates. CI must validate against the pinned AFT release; do not fake missing generated files to make validation pass.
+
+**Mocked acceptance tests required before any future apply:**
+
+- Account manifest has exactly the approved named accounts; no duplicate root email, account name or module name.
+- Every request targets an existing OU with an enabled Control Tower baseline.
+- account_customizations_name resolves to exactly one customization folder.
+- Payments request sets PCI metadata and routes only to the payments customization.
+- Every sandbox has an owner, USD 300 budget and idle-closure policy metadata.
+- No account customization attempts to create/delete Control Tower-managed CloudTrail or Config resources.
+- New member accounts enroll into security delegated administrators and findings aggregation.
+- Default VPC cleanup refuses to delete a VPC with non-default resources or dependencies.
+- SCP tests prove intended denials and required platform/service workflows remain allowed.
+- Terraform plan-only output is reviewed and archived with account ID, commit SHA, AFT release and approval metadata. AFT supports plan-only customization runs; this project must not invoke an apply run.
+
+### 18.11 Increment 1 completion gate
+
+Increment 1 is complete only when all evidence exists:
+
+- Approved ADR for AFT management-account placement and final account count.
+- Approved Control Tower home Region and governed Region list.
+- Approved OU/account manifest including all 14 squad sandboxes.
+- Pinned AFT, Terraform distribution/version, AWS provider and VCS compatibility matrix.
+- Four AFT repository contracts and protected-branch settings.
+- Account request schema tests and customization-folder mapping tests.
+- Baseline ownership matrix with Control Tower-managed resources excluded from duplicate Terraform ownership.
+- Central security delegated-admin and Config conformance-pack design.
+- SCP policy tests with positive and negative cases.
+- Static checks passing against the pinned toolchain; no AWS plan/apply required.
+
+**Status:** implementation contract and representative account-local Terraform resources are documented. No AFT, Control Tower, AWS Organizations, IAM, security services or accounts have been deployed or changed.
+
+### 18.12 Primary references
+
+- [AWS Control Tower — deploy AFT](https://docs.aws.amazon.com/controltower/latest/userguide/aft-getting-started.html)
+- [AWS Control Tower — provision an account with AFT](https://docs.aws.amazon.com/controltower/latest/userguide/aft-provision-account.html)
+- [AWS Control Tower — AFT account customizations](https://docs.aws.amazon.com/controltower/latest/userguide/aft-account-customization-options.html)
+- [AWS Control Tower — landing-zone setup and managed-resource warning](https://docs.aws.amazon.com/prescriptive-guidance/latest/designing-control-tower-landing-zone/setup.html)
+- [AWS Control Tower — Region behavior](https://docs.aws.amazon.com/controltower/latest/userguide/region-how.html)
