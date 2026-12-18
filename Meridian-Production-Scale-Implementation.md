@@ -329,7 +329,8 @@ remote_state {
 
 | Cluster | Account/Region | Purpose | Nodes |
 |---|---|---|---:|
-| platform-hub | shared-services/use1 | Argo, Grafana, platform, CI | 6 |
+| mgmt-nonprod | shared-services / Region TBD | Non-production Argo CD hub | Capacity TBD |
+| mgmt-prod | shared-services / Region TBD | Production Argo CD hub | Capacity TBD |
 | dev | dev/use1 | Shared dev, off at night | ~10 |
 | staging | staging/use1 | Rehearsal | ~25 |
 | perf | perf/use1 | Load/chaos, on demand | 0–170 |
@@ -5775,7 +5776,7 @@ Use sample metric series and synthetic alert events to test SLO arithmetic, burn
 6. Review the [acceptance gates](#2318-acceptance-gates) and [no-deploy validation plan](#2319-validation-plan-no-deployment) before declaring the operating model designed.
 
 
-This section turns the blueprint's monitoring and operating model into an implementable operating contract for the eight-cluster fleet, 45 services, 14 product squads, 10-person platform team and two-Region production footprint. This is a documentation/configuration reference. No AWS resources, alert routes, dashboards, PagerDuty services or workloads are created by this change.
+This section turns the blueprint's monitoring and operating model into an implementable operating contract for the nine-cluster production fleet, 45 services, 14 product squads, 10-person platform team and two-Region production footprint. This is a documentation/configuration reference. No AWS resources, alert routes, dashboards, PagerDuty services or workloads are created by this change.
 
 ### 23.1 Operating objectives and ownership
 
