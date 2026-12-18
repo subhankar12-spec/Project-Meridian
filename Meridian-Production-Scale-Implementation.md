@@ -1946,6 +1946,286 @@ Before treating this baseline as ready for an AFT customization run, retain:
 
 **Do not claim completion from terraform validate alone.** It proves that Terraform can parse and validate the configuration against the selected provider schema. It does not prove AWS-side permissions, successful AFT execution, security effectiveness, or production readiness.
 
+### 18.10.3 Build the central security control plane — organization and Region workflow
+
+This section connects the short central-security contract into a reviewable implementation. It explains which account owns administration, which Region-specific tasks must be repeated, how new accounts become covered, and what evidence proves coverage. It remains a no-deploy exercise: the AWS CLI commands below are reference commands only and must not be executed in this repository workflow.
+
+#### A. First understand the account and trust boundaries
+
+Meridian uses a dedicated security account (the account inventory calls this security-audit) as the delegated administration and findings aggregation boundary. The Organizations management account remains responsible for organization governance and for registering delegated administrators. The security account operates the supported security services after delegation.
+
+~~~text
+AWS Organizations management account
+  |
+  |-- approves / registers delegated administrators
+  |-- enables trusted service access where required
+  |-- owns organization-level governance
+  |
+  +------ delegated administration ------+
+                                         |
+                                  security-audit account
+                                  |
+                    +----------------+------------------+
+                    |                |                  |
+                    v                v                  v
+                GuardDuty       Security Hub        Inspector
+                    |                |                  |
+                    +----------------+------------------+
+                                     |
+                           centralized security findings
+                                     |
+                          incident / security workflow
+                                     |
+                     ticket, alert, triage, owner, evidence
+
+Member accounts (workloads, data, payments, sandboxes)
+  |        |          |            |
+  +--------+----------+------------+
+       service-specific enrollment
+       in each approved Region
+~~~
+
+Delegation is not the same thing as enabling a service in every member account. It establishes which member account can administer that service for the organization. Each service still has its own Region, enrollment, auto-enable and coverage behavior. AWS describes this delegated-administrator pattern as a way to keep security administration out of the Organizations management account. See the [AWS Security Reference Architecture guidance](https://docs.aws.amazon.com/prescriptive-guidance/latest/security-reference-architecture/management-account.html) and [security tooling account guidance](https://docs.aws.amazon.com/prescriptive-guidance/latest/security-reference-architecture/security-tooling.html).
+
+#### B. Create a service-by-Region coverage contract
+
+Do not use one boolean called security_enabled. It hides important differences between services. Use an explicit coverage record for each service, Region and account scope.
+
+security-coverage.json:
+
+~~~json
+{
+  "organization": "meridian",
+  "management_account_role": "organization-governance",
+  "delegated_admin_account": "security-audit",
+  "regions": ["us-east-1", "us-west-2"],
+  "services": [
+    {
+      "name": "guardduty",
+      "service_principal": "guardduty.amazonaws.com",
+      "scope": "all-governed-accounts",
+      "regions": ["us-east-1", "us-west-2"],
+      "new_account_enrollment": "auto-enable",
+      "findings_destination": "security-audit"
+    },
+    {
+      "name": "securityhub",
+      "service_principal": "securityhub.amazonaws.com",
+      "scope": "all-governed-accounts",
+      "regions": ["us-east-1", "us-west-2"],
+      "new_account_enrollment": "central-configuration-policy",
+      "findings_destination": "security-audit"
+    },
+    {
+      "name": "inspector",
+      "service_principal": "inspector2.amazonaws.com",
+      "scope": "all-governed-accounts",
+      "regions": ["us-east-1", "us-west-2"],
+      "new_account_enrollment": "organization-auto-enable",
+      "findings_destination": "security-audit"
+    },
+    {
+      "name": "access-analyzer",
+      "service_principal": "access-analyzer.amazonaws.com",
+      "scope": "organization-external-access",
+      "regions": ["us-east-1", "us-west-2"],
+      "new_account_enrollment": "organization-analyzer",
+      "findings_destination": "security-audit"
+    },
+    {
+      "name": "macie",
+      "service_principal": "macie.amazonaws.com",
+      "scope": "data-and-approved-sensitive-data-accounts",
+      "regions": ["us-east-1", "us-west-2"],
+      "new_account_enrollment": "explicit-data-scope",
+      "findings_destination": "security-audit"
+    },
+    {
+      "name": "config-conformance",
+      "service_principal": "config.amazonaws.com",
+      "scope": "approved-organization-ou-and-account-targets",
+      "regions": ["us-east-1", "us-west-2"],
+      "new_account_enrollment": "organization-conformance-pack",
+      "findings_destination": "security-audit"
+    }
+  ]
+}
+~~~
+
+This file is an intended coverage contract, not an AWS API payload. The values for service principal, account scope and enrollment method must be checked against the chosen AWS service feature and current Region support before a production rollout. It is deliberately explicit that Macie is not enabled indiscriminately across every sandbox.
+
+Why this file is useful:
+
+- It makes Region coverage testable instead of relying on a console screenshot.
+- It records that Macie has a narrower account scope than GuardDuty or Security Hub.
+- It prevents a new account from being called protected merely because it appears in Organizations.
+- It gives CI a stable object to compare with read-only inventory exports from the two Regions.
+
+#### C. Understand delegation and regional setup as separate stages
+
+Use this order for every service:
+
+1. Management-account authorization: verify the organization management account has approved the service and the intended security-audit account.
+2. Trusted access and delegation: enable the service's Organizations integration and register the intended delegated administrator using that service's supported process.
+3. Regional administrator initialization: initialize the service in us-east-1 and us-west-2 where supported. Many security services are regional; registering the administrator in one Region does not prove coverage in the other.
+4. Member enrollment: enroll existing accounts and define how future accounts are enrolled. Do not assume that turning on auto-enable retroactively fixes every existing member.
+5. Policy/configuration: configure the service's standards, coverage options, exclusions and approved OU/account scope.
+6. Findings and operations: confirm findings arrive centrally, owners receive them, and the incident workflow can track them to closure.
+7. Continuous reconciliation: compare organization account inventory against each service's member inventory and report missing, suspended, opted-out or failed accounts.
+
+For example, GuardDuty's delegated administrator and member relationships are regional. AWS instructs administrators to designate and manage the service in each desired Region. Macie also requires repeating organization integration in each Region, and its new-account auto-enable behavior is a separate setting. See [GuardDuty organization management](https://docs.aws.amazon.com/guardduty/latest/ug/guardduty_organizations.html), [Macie organization integration](https://docs.aws.amazon.com/macie/latest/user/accounts-mgmt-ao-integrate.html) and [Macie multi-Region considerations](https://docs.aws.amazon.com/macie/latest/user/accounts-mgmt-ao-notes.html).
+
+#### D. Service-specific implementation decisions
+
+| Service | What the platform team configures | What must be proven |
+|---|---|---|
+| GuardDuty | Delegated administrator, detector in each approved Region, organization membership, auto-enable configuration, protection plans selected by policy | Every governed account is a member in both Regions; new-account behavior is enabled; findings are visible centrally |
+| Security Hub | Delegated administrator, selected standards/control set, central configuration policies and target OUs/accounts, aggregation Region and linked Region behavior | The intended accounts and Regions are enabled; standards are active; control exceptions have owner, reason and expiry |
+| Inspector | Delegated administrator, supported resource coverage (EC2, ECR, Lambda as applicable), organization auto-enable | Expected resource types are covered; newly enrolled accounts join; coverage gaps are visible |
+| IAM Access Analyzer | Organization-level external-access analyzer in the security account; separate account-scoped analyzers only where the design requires account-local zone-of-trust findings | Organization analyzer exists in each intended Region; findings are reviewed; account-scoped analyzer needs are not confused with organization scope |
+| Macie | Delegated administrator, approved data-account membership, automated discovery/job scope, exclusions, retention and cost controls | Only approved data accounts are enrolled; S3 inventory/classification coverage is understood; new data accounts follow the enrollment process |
+| AWS Config conformance packs | Organization conformance pack templates and target OU/account exclusions, deployed in each supported Region through the approved management/delegated-admin path | Every intended account has a successful deployment status; failed and excluded accounts are explained; recorder prerequisites are satisfied |
+
+**Important service distinctions**
+
+- GuardDuty is regional. A delegated administrator configured in one Region is not proof of administration in the second Region.
+- Macie is regional and requires the same designated administrator account across Regions. The management account makes the designation separately in each Region.
+- AWS Config organization conformance-pack operations are Region-specific. The organization deployment must be performed in each Region where the rules are required. AWS also documents a recorder prerequisite for newly added accounts and a bounded retry window if a recorder is absent.
+- IAM Access Analyzer organization scope means the organization is the zone of trust. It identifies supported resources shared outside that trust boundary; it is not a general-purpose scanner for every internal permission path. If account-scoped findings are required, define and deploy those separately.
+- Security Hub standards and controls create findings; they do not automatically remediate every finding. Exceptions need a named risk owner and an expiry date.
+
+AWS references: [AWS Config organization conformance packs](https://docs.aws.amazon.com/config/latest/developerguide/conformance-pack-organization-apis.html), [IAM Access Analyzer organization findings](https://docs.aws.amazon.com/IAM/latest/UserGuide/access-analyzer-findings.html), [Access Analyzer delegated administrator](https://docs.aws.amazon.com/IAM/latest/UserGuide/access-analyzer-delegated-administrator-add.html).
+
+#### E. Example operator command shapes — reference only, do not execute
+
+The commands below illustrate the distinction between organization-level registration and regional service configuration. They are not a deployment script. Do not paste the whole block into a terminal: the no-deploy boundary remains in force.
+
+Read-only inspection examples:
+
+~~~bash
+# Confirm the organization identity from an approved read-only session.
+aws organizations describe-organization
+
+# Inspect delegated administrators registered for a service principal.
+aws organizations list-delegated-administrators \
+  --service-principal guardduty.amazonaws.com
+
+# Inspect organization accounts; compare the result with the approved account inventory.
+aws organizations list-accounts
+
+# Query the service in an explicitly selected Region using the appropriate
+# service-specific read-only list/describe operation and role.
+~~~
+
+A delegation operation is a management-account change, not a member-account Terraform resource. For example, AWS documents service-specific trusted-access and delegated-admin prerequisites for GuardDuty and Macie. The exact sequence differs by service; do not assume that one generic Organizations command fully enables every service feature. Consult the service's current delegation procedure before any real change.
+
+AWS Config is a separate case: organization conformance packs use organization-level Config APIs, and the operation is Region-specific. AWS documents PutOrganizationConformancePack as the organization deployment operation and notes that a management account or delegated administrator can call it. This project does not call it.
+
+#### F. Define how findings reach the incident workflow
+
+A finding is useful only if it reaches a person or team that can act on it. Define the routing contract before enabling every detector.
+
+~~~text
+Security service finding
+        |
+        v
+Service-native finding store / Security Hub
+        |
+        v
+Regional EventBridge rule
+        |
+        v
+Central security event bus or approved ingestion endpoint
+        |
+        +----> durable queue / dead-letter queue
+        |
+        v
+Normalizer and deduplication
+        |
+        +----> ticket with account, Region, resource, severity,
+        |      control ID, first-seen and last-seen timestamps
+        |
+        +----> on-call notification for urgent findings
+        |
+        v
+Owner acknowledgement -> investigation -> remediation
+        |
+        v
+Closure evidence / accepted-risk record with expiry
+~~~
+
+The implementation must define, not merely assume:
+
+- Event source and event schema for each service.
+- Which Region emits the event and where it is aggregated.
+- Idempotency key (for example, service + finding ID + account + Region).
+- Retry policy, queue retention and dead-letter handling.
+- Severity mapping and escalation policy.
+- Ticket owner mapping using account/service ownership metadata.
+- Suppression rules and their expiry/approval process.
+- Evidence retention and audit access.
+- A periodic reconciliation job for findings that were not delivered to the ticketing system.
+
+Do not treat an EventBridge rule as durable storage or as proof of end-to-end delivery. The queue/target, permissions, retry behavior, dead-letter path and downstream consumer all require independent tests.
+
+#### G. Validate the coverage contract locally
+
+The following checks operate only on the JSON file. They do not query or modify AWS.
+
+~~~bash
+# Confirm JSON syntax.
+jq -e . security-coverage.json >/dev/null
+
+# Confirm the two architecture Regions are represented in the document.
+jq -e '.regions == ["us-east-1", "us-west-2"]' security-coverage.json
+
+# Ensure each listed service has both Regions.
+jq -e '
+  all(.services[];
+    (.regions | sort) == ["us-east-1", "us-west-2"]
+  )
+' security-coverage.json
+
+# Ensure Macie is explicitly scoped more narrowly than all governed accounts.
+jq -e '
+  [.services[] | select(.name == "macie") | .scope]
+  == ["data-and-approved-sensitive-data-accounts"]
+' security-coverage.json
+
+# Ensure every service routes to the central security account.
+jq -e 'all(.services[]; .findings_destination == "security-audit")' security-coverage.json
+~~~
+
+Expected result: each command exits with status 0 for the example file. A non-zero status means the coverage contract no longer matches the architecture assumptions and should block the documentation/CI check.
+
+Add negative tests for these cases:
+
+| Deliberate defect | Expected result |
+|---|---|
+| Remove us-west-2 from GuardDuty | Region coverage test fails |
+| Change Macie scope to all governed accounts | Macie scope test fails |
+| Remove findings_destination from Inspector | Central routing test fails |
+| Duplicate a service name | A uniqueness test fails |
+| Add a Region outside the approved architecture list | Region allowlist test fails |
+| Mark a service auto-enable without recording its service-specific prerequisites | Human review fails; do not infer complete enrollment |
+
+#### H. Production readiness evidence
+
+Before any future controlled rollout, the evidence package must contain:
+
+1. Approved delegated-administrator account ID and service list.
+2. Trusted-access and delegated-admin status for each service.
+3. Regional service initialization and member-account coverage for both us-east-1 and us-west-2.
+4. Explicit list of Macie-in-scope accounts and documented exclusions.
+5. AWS Config conformance-pack deployment status per account and Region, including failures and exclusions.
+6. Security Hub standards/control status and all accepted exceptions with owner and expiry.
+7. A tested sample finding from each enabled service through to a ticket or equivalent incident record.
+8. Evidence that the queue/DLQ and retry path work during downstream unavailability.
+9. A reconciliation report showing that every eligible Organizations account is either covered or has an approved exception.
+10. Recovery procedure for changing a delegated administrator, including service-specific impact assessment.
+
+**Completion rule:** do not mark the central security control plane complete because the delegated administrator is registered. Completion requires regional coverage, member enrollment, findings delivery, operational ownership and an auditable exception process.
+
 ### 18.11 Increment 1 completion gate
 
 Increment 1 is complete only when all evidence exists:
