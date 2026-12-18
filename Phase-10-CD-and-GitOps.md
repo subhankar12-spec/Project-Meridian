@@ -1,7 +1,7 @@
 # Phase 10 – CD and GitOps
 
 > **Project:** Meridian Commerce Platform  
-> **Phase:** 10 of 17  
+> **Phase:** 10 of 18  
 > **Documentation status:** Complete for this chapter; implementation and production validation remain open  
 > **Primary Region:** `us-east-1`  
 > **DR Region:** `us-west-2`  
