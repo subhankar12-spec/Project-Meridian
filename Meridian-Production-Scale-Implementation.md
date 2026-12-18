@@ -4315,8 +4315,9 @@ data "aws_cloudfront_cache_policy" "caching_disabled" {
   name = "Managed-CachingDisabled"
 }
 
-data "aws_cloudfront_origin_request_policy" "all_viewer_except_host_header" {
-  name = "Managed-AllViewerExceptHostHeader"
+data "aws_cloudfront_origin_request_policy" "all_viewer" {
+  # Preserve the viewer Host header so ALB/Ingress host-based routing works.
+  name = "Managed-AllViewer"
 }
 
 resource "aws_cloudfront_distribution" "apps" {
@@ -4343,13 +4344,19 @@ resource "aws_cloudfront_distribution" "apps" {
     cached_methods         = ["GET", "HEAD"]
     compress               = true
     cache_policy_id          = data.aws_cloudfront_cache_policy.caching_disabled.id
-    origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer_except_host_header.id
+    origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer.id
   }
 
   viewer_certificate {
     acm_certificate_arn      = var.cloudfront_acm_certificate_arn
     ssl_support_method       = "sni-only"
     minimum_protocol_version = "TLSv1.2_2021"
+  }
+
+  logging_config {
+    bucket          = var.cloudfront_logs_bucket_domain_name
+    include_cookies = false
+    prefix          = "cloudfront/"
   }
 
   web_acl_id   = aws_wafv2_web_acl.edge.arn
