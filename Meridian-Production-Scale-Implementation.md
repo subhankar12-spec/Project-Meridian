@@ -7884,6 +7884,124 @@ This is a policy template, not a drop-in workflow. Replace action placeholders o
 4. Exact version lockfile and schema validation across every Terraform module, Helm chart and Kubernetes CRD.
 5. Complete edge logging, DNS/ARC resources, private ALB listener/target-group contract and payments-account edge topology.
 
+### 25.10 Disaster-recovery automation, restore validation and evidence
+
+The DR design is not complete when replication is enabled. Meridian needs two distinct capabilities:
+
+- **Restore:** recover a known-good copy into an isolated account/Region after deletion, corruption, ransomware or operator error.
+- **Regional failover:** move service operation to the warm standby Region after an approved regional incident.
+
+These paths have different objectives and must be tested independently. Replication is for availability; backups are for recovery from replicated corruption or malicious changes.
+
+#### Recovery control plane and automation boundaries
+
+Keep the recovery runbook, infrastructure code, signed artifacts, KMS/key ownership records, DNS/ARC routing-control details and evidence index outside the primary Region's failure domain. The isolated backup-vault account must not depend on production credentials to protect or restore recovery points.
+
+Use a staged recovery workflow with human approval at destructive or data-authority transitions:
+
+1. **Detect and declare:** external watchdog and customer synthetics detect impact; incident commander classifies the incident as service/AZ/Region/data corruption/security event.
+2. **Choose the recovery path:** service recovery, restore from backup or regional failover. Record why the selected path meets the required RPO/RTO.
+3. **Protect evidence:** preserve CloudTrail, Config, database logs, security alerts, relevant object versions and incident timeline. Security incident response controls evidence access.
+4. **Authorize:** incident commander, data owner and security/backup owner approve the operation. Payment recovery additionally requires the payment owner.
+5. **Provision isolated recovery:** use the approved recovery account/Region, known-good Terraform commit, provider lockfile, signed images and pre-approved KMS grants.
+6. **Restore data:** restore the selected recovery point; never overwrite the only known-good copy.
+7. **Validate integrity:** run engine-level checks, schema checks, row/record counts, checksums or domain invariants, referential/business checks and application smoke tests.
+8. **Validate security:** verify encryption, IAM access, private endpoints, audit logging, malware/integrity controls and secret rotation.
+9. **Reconcile writes/events:** determine the last durable transaction/event, replay only idempotent events, identify duplicates/gaps and obtain business owner approval.
+10. **Release traffic:** only after data owner and service owner approve integrity and the incident commander authorizes routing.
+11. **Capture evidence:** record start/end timestamps, selected recovery point, measured RPO/RTO, test results, approvers, commands/automation version and deviations.
+12. **Improve:** create tracked corrective actions with owner and due date; repeat the failed test.
+
+Automation may collect inventory, check prerequisites, start approved restore jobs and assemble evidence. It must not independently choose the authoritative database, delete recovery points, promote a writer, disable a Region's fence or switch customer traffic without the explicit approval gate.
+
+#### Store-specific restore procedure
+
+| Store | Restore action | Integrity checks before use |
+|---|---|---|
+| Aurora PostgreSQL | Restore snapshot/PITR to a new cluster in isolated recovery VPC; restore parameter/security configuration from code; apply only approved KMS key grants | Cluster status, schema/migration version, critical table counts, referential checks, latest committed order/payment invariants, application read/write test |
+| DynamoDB | Point-in-time restore to a new table; restore indexes, TTL, streams, encryption and access configuration from code; do not overwrite original | Key/index definitions, item counts where feasible, sampled item checks, idempotency ledger, TTL semantics and conditional-write tests |
+| S3 | Recover object versions or restore backup copy; validate bucket policy, KMS, Object Lock, replication and lifecycle configuration | Object inventory, version IDs, checksums/ETags where appropriate, manifest completeness and sample decrypt/read |
+| OpenSearch | Restore snapshot to isolated domain or rebuild from authoritative source/events | Cluster health, index mappings/templates, shard allocation, document counts, alias targets and representative query results |
+| MSK | Recreate/restore topic configuration and ACLs; use replicated topics or replay from durable source/outbox/archive | Partition count/config, schema compatibility, event ID/sequence continuity, duplicate handling, consumer lag and replay bounds |
+| Valkey | Restore session/cart snapshot or promote healthy Global Datastore according to incident type; rebuild disposable hot cache | Session validity, cart durable-source reconciliation, TTL behavior, memory headroom and client failover |
+| Terraform state | Recover exact state object version from S3 versioning after approval; preserve the damaged version for forensics | State lineage/serial, resource inventory, KMS decrypt, lock operation and read-only plan comparison |
+| Git/GitOps | Rebuild from protected remote Git and signed commit/tag; verify pinned chart/image digests and branch protection | Commit signature/provenance, repo access, Argo desired-state diff and known-good release digest |
+
+For Aurora, planned switchover and unplanned failover are not interchangeable. AWS documents planned switchover as a no-data-loss operation when clusters are healthy and synchronized; unplanned failover can lose transactions not yet replicated. The runbook must measure actual replication lag and record the selected operation. See [Aurora Global Database DR guidance](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database-disaster-recovery.html).
+
+For DynamoDB MREC, do not equate asynchronous replication with zero RPO. AWS documents per-item last-writer-wins conflict resolution. A restored table or promoted Region must be checked against the single-writer/entity-ownership policy. See [DynamoDB global-table behavior](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/V2globaltables_HowItWorks.html).
+
+For AWS Backup Vault Lock, Compliance mode becomes immutable after the configured grace period. Test retention and restore procedures before starting that lock period; ensure no recovery point is accidentally retained forever. See [AWS Backup Vault Lock](https://docs.aws.amazon.com/aws-backup/latest/devguide/vault-lock.html).
+
+#### Regional failover decision gates
+
+Do not use a single health check as the failover trigger. Before promoting a data writer or changing routing, evaluate:
+
+| Gate | Required evidence | Stop condition |
+|---|---|---|
+| Incident scope | Independent external synthetics, AWS health and service dependency view | Evidence indicates only a local workload issue that can be mitigated without Region failover |
+| Write fencing | Old Region writer/consumers stopped or proven unable to commit side effects | Cannot prove single-writer ownership |
+| Aurora | Secondary cluster healthy; replication lag known; promotion method approved | Unknown data loss exceeds business tolerance |
+| DynamoDB | Local replica healthy; replication lag/conflict policy understood; writer ownership epoch changed | Concurrent writers could corrupt business state |
+| MSK | Replication lag/offset gap measured; event replay plan approved | Duplicate side effects cannot be safely reconciled |
+| Payments | Processor authorization/capture/refund state reconciled; idempotency controls ready | In-flight payment state is ambiguous |
+| Standby capacity | EKS nodes/pods, IPs, quotas, ALB targets and dependencies meet minimum service capacity | Tier 0 capacity or network path not ready |
+| Security | KMS decrypt, secrets, certificates and workload identity work in standby | Any required key/secret access is unverified |
+| Routing | ARC safety rules and target health validated; old writer fenced | Safety rule cannot prove a single active writer |
+| Business validation | Login, catalogue, cart, checkout, payment sandbox/approved test, order confirmation | Any critical journey fails |
+
+#### Recovery exercise schedule
+
+| Frequency | Exercise | Minimum scope |
+|---|---|---|
+| Weekly | Automated restore smoke | Restore one rotating critical dataset to isolated environment; schema and application read check |
+| Monthly | Data service restore | Aurora PITR/snapshot, DynamoDB PITR, S3 version recovery, OpenSearch snapshot restore |
+| Quarterly | Regional failover game day | EKS warm standby, Aurora promotion, DynamoDB writer transfer, MSK replay, secrets/KMS, edge routing and synthetic checkout |
+| Semiannual | Backup-vault compromise scenario | Prove production roles cannot delete/shorten retention; recover using isolated backup administration |
+| Annually | Full business continuity rehearsal | End-to-end service and people/process exercise including customer communications, payment reconciliation and failback |
+
+Rotate the specific dataset/service each week so that every Tier 0/1 data domain is restored at least monthly. If a restore test fails, open a P0/P1 issue and repeat after remediation; do not mark the backup control green because the backup job succeeded.
+
+#### Recovery evidence record
+
+~~~yaml
+exercise:
+  id: DR-REPLACE-YYYY-NNN
+  scenario: regional-failover
+  environment: isolated-recovery
+  primary_region: us-east-1
+  recovery_region: us-west-2
+  started_at_utc: REPLACE
+  declared_at_utc: REPLACE
+  service_restored_at_utc: REPLACE
+  approved_by:
+    incident_commander: REPLACE
+    data_owner: REPLACE
+    security_owner: REPLACE
+  recovery_points:
+    aurora: REPLACE_SNAPSHOT_OR_PITR_TIMESTAMP
+    dynamodb: REPLACE_PITR_TIMESTAMP
+    s3_manifest: REPLACE_OBJECT_VERSION_OR_MANIFEST
+    opensearch: REPLACE_SNAPSHOT
+  measured:
+    rpo_seconds: REPLACE
+    rto_seconds: REPLACE
+    duplicate_events: REPLACE
+    missing_events: REPLACE
+  integrity_checks:
+    schema: pass-or-fail
+    critical_business_invariants: pass-or-fail
+    payment_reconciliation: pass-or-fail
+    synthetic_journey: pass-or-fail
+  deviations: []
+  corrective_actions:
+    - owner: REPLACE
+      due_date: REPLACE
+      tracking_reference: REPLACE
+~~~
+
+The YAML above is an evidence template, not a generated test result. Keep real timestamps and evidence references in the restricted evidence system, not in a public repository.
+
 **Validation boundary:** defects above were identified by comparing guide code/interfaces with pinned module/provider documentation and the source blueprint. No Terraform validation, Helm lint, Kubernetes schema validation, AWS API call, deployment, plan or apply was executed. Continue to label examples unvalidated until those checks run in a controlled non-production environment.
 
 ---
