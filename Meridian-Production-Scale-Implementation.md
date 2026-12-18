@@ -2196,3 +2196,688 @@ Static checks run in CI without AWS credentials:
 - [Terraform Pod Identity association](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/eks_pod_identity_association)
 - [Karpenter NodePools](https://karpenter.sh/docs/concepts/nodepools/)
 - [Karpenter disruption and interruption handling](https://karpenter.sh/docs/concepts/disruption/)
+
+
+---
+
+## 21. Application delivery — CI, artifact trust, GitOps and progressive release
+
+**Purpose:** turn a reviewed change in one of the 45 service repositories into a verified immutable image, then promote that exact image through dev, staging and both production Regions. GitHub Actions builds and proves the artifact. The GitOps repository records desired state. Argo CD reconciles clusters. Argo Rollouts controls customer traffic. CI never receives Kubernetes credentials.
+
+**No-deploy boundary:** these are implementation contracts. Do not run workflows against AWS, install controllers, create IAM roles, change DNS or sync applications as part of this increment.
+
+### 21.1 End-to-end delivery contract
+
+| Boundary | Input | Output | Authority |
+|---|---|---|---|
+| Source/review | Service source, tests, dependency locks | Approved commit | GitHub rulesets and CODEOWNERS |
+| Build/attest | Approved source commit | ECR digest, SBOM, signature/provenance | Per-repository OIDC role |
+| Promotion | Verified digest and test evidence | PR changing GitOps values | Narrow GitHub App |
+| Reconciliation | Merged GitOps commit | Cluster state and traffic shift | Argo CD spoke role and Rollouts |
+
+The immutable identity is repository@sha256:digest, not a mutable tag. Build once. Promote the same digest; never rebuild separately for staging, production or DR.
+
+~~~text
+45 service repositories
+  PR → tests / lint / SAST / SCA / secret scan / contract checks
+  merge to protected main
+       ↓
+  ephemeral runner → OIDC → one ECR push role
+       ↓
+  build linux/arm64 once → ECR digest
+       ↓
+  SBOM + provenance + signature + vulnerability decision
+       ↓
+  promotion bot opens platform-gitops PR (digest only)
+       ↓
+  dev auto-promotion → health + smoke test
+       ↓
+  staging promotion → 15-minute bake + smoke/contract tests
+       ↓
+  approved production PR → prod-apps-use1 canary → bake
+       ↓
+  prod-apps-usw2 canary → payments path separately approved
+       ↓
+  Argo CD sync → Rollouts → Prometheus analysis → complete or abort
+~~~
+
+### 21.2 Repository and ownership model
+
+Use the blueprint's polyrepo model: about 60 repositories, 45 service repositories and shared platform repositories.
+
+| Repository | Owner | Contents / authority |
+|---|---|---|
+| orders, catalogue, cart, etc. | Service squad | Source, tests, Dockerfile, small workflow caller |
+| platform-ci | Platform engineering | Reusable workflows and composite actions |
+| platform-charts | Platform engineering | Versioned golden-path Helm chart |
+| platform-gitops | Platform + service CODEOWNERS | Cluster inventory, ApplicationSets, values and promotion history |
+| platform-addons | Platform engineering | Controller charts and pinned configuration |
+| infra-live / infra-modules | Cloud platform | AWS resources and IAM, not application releases |
+| infra-policy | Security/platform | Admission, image trust and policy tests |
+| runbooks / adr | Service owners + SRE | Operational procedures and decisions |
+
+Branch rules require PRs, required checks, CODEOWNERS, linear history, no force pushes, and protected production Environments with named reviewers. Payment and infrastructure changes require two independent approvals. Pin reusable workflows and third-party actions to reviewed full commit SHAs. Use concurrency groups per service/environment/Region. Do not allow routine administrator bypass.
+
+### 21.3 GitHub-to-AWS identity and ECR permissions
+
+Create the GitHub OIDC provider in shared-services, which owns central ECR. Provider URL is https://token.actions.githubusercontent.com; audience is sts.amazonaws.com. Each service has a separate push role. Trust matches the exact organization, repository and protected branch or GitHub Environment subject. Never use a wildcard organization-wide subject.
+
+~~~hcl
+data "aws_iam_policy_document" "orders_ci_trust" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    principals {
+      type        = "Federated"
+      identifiers = [var.github_oidc_provider_arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = ["repo:meridian/orders:ref:refs/heads/main"]
+    }
+  }
+}
+resource "aws_iam_role" "orders_ci_push" {
+  name               = "ci-orders-ecr-push"
+  assume_role_policy = data.aws_iam_policy_document.orders_ci_trust.json
+}
+~~~
+
+For a GitHub Environment, the subject commonly becomes repo:ORG/REPO:environment:ENVIRONMENT; use the exact subject and protect that Environment. GitHub immutable subject claims may include organization/repository IDs for repositories created after 15 July 2026 or opted in to immutable claims. Inspect actual token claims and encode the exact subject; do not guess which format applies.
+
+ECR authorization token requires Resource="*", while image write actions are scoped to one repository.
+
+~~~hcl
+data "aws_iam_policy_document" "orders_ecr_push" {
+  statement {
+    sid       = "GetEcrAuthorizationToken"
+    effect    = "Allow"
+    actions   = ["ecr:GetAuthorizationToken"]
+    resources = ["*"]
+  }
+  statement {
+    sid    = "PushOnlyOrdersRepository"
+    effect = "Allow"
+    actions = [
+      "ecr:BatchCheckLayerAvailability",
+      "ecr:InitiateLayerUpload",
+      "ecr:UploadLayerPart",
+      "ecr:CompleteLayerUpload",
+      "ecr:PutImage",
+      "ecr:BatchGetImage"
+    ]
+    resources = [var.orders_ecr_repository_arn]
+  }
+}
+~~~
+
+Use separate identities for PR verification (no AWS credentials), main-branch build (one ECR repository), promotion bot (GitHub App only), Terraform plan (account-specific read-only role), Terraform apply (separate protected role), and platform add-on release. An application build role must never assume a production Terraform or EKS administrator role.
+
+### 21.4 Runner architecture and build isolation
+
+The blueprint targets about 400 pipeline runs/day and uses ephemeral Graviton runners on shared-services EKS. Use Actions Runner Controller (ARC) scale sets or an equivalent supported ephemeral runner design.
+
+| Pool | Work | Boundary |
+|---|---|---|
+| untrusted-pr | Fork-safe static checks | No AWS OIDC, internal network or secrets |
+| trusted-ci | Tests and dependency checks | Ephemeral pod, restricted egress |
+| release-sign | Publish and attest protected main commit | Exact repo OIDC role only |
+| infra-plan | Terraform plan | Account-specific read-only role |
+| infra-apply | Approved infrastructure change | Separate protected pool and approval |
+
+Never run fork code on a runner that can reach private AWS endpoints. Destroy runner pods after each job; do not share writable workspaces or executable caches across trust boundaries. Build without a privileged Docker socket. Prefer rootless BuildKit or an isolated remote builder. If a build method requires privileged mode, isolate it as a separate high-risk service. Use ARM64 runners and build linux/arm64 for the Graviton fleet; AMD64 is an explicit service exception.
+
+### 21.5 Reusable workflow contract
+
+A service repository contains a small caller; it does not define its own AWS permissions, scanners, signing policy or release logic. Pin reusable workflows and third-party actions to reviewed full commit SHAs.
+
+~~~yaml
+name: service-ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  verify:
+    uses: meridian/platform-ci/.github/workflows/service-ci.yml@REVIEWED_FULL_COMMIT_SHA
+    with:
+      service: orders
+      language: java
+      tier: 0
+~~~
+
+The reusable workflow runs unit/integration tests, lint, SAST, dependency and license checks, secret scanning, contract tests, backward-compatible migration checks and manifest validation. Only after all required jobs pass may the protected main-branch build job request OIDC credentials.
+
+Illustrative build job contract (the platform team must replace placeholders and test the workflow against the pinned action versions):
+
+~~~yaml
+build:
+  if: push-to-protected-main-only
+  needs: [test, security]
+  runs-on: [self-hosted, linux, arm64, release-sign]
+  permissions:
+    contents: read
+    id-token: write
+  steps:
+    - uses: actions/checkout@REVIEWED_FULL_COMMIT_SHA
+      with:
+        persist-credentials: false
+    - uses: aws-actions/configure-aws-credentials@REVIEWED_FULL_COMMIT_SHA
+      with:
+        role-to-assume: SERVICE_SPECIFIC_ECR_PUSH_ROLE
+        aws-region: us-east-1
+    - uses: aws-actions/amazon-ecr-login@REVIEWED_FULL_COMMIT_SHA
+    - uses: docker/build-push-action@REVIEWED_FULL_COMMIT_SHA
+      with:
+        context: .
+        push: true
+        platforms: linux/arm64
+        tags: SERVICE_ECR_REPOSITORY:SOURCE_COMMIT_SHA
+    - name: Generate SBOM and provenance
+      run: make sbom provenance
+~~~
+
+This is a contract, not a drop-in workflow: implement the build digest output, make targets, action SHAs, runner labels, role variables and attestation commands in platform-ci. The job must fail closed if SBOM/provenance generation or publication fails. Only the build job gets id-token: write. That permission allows token retrieval; AWS authority comes from IAM trust and role policy.
+
+### 21.6 Image construction, scanning, signatures and provenance
+
+Platform engineering owns minimal Java, Node, Go and Python base images. Rebuild weekly and on critical CVE events. Each base image has pinned base digests, package locks, non-root runtime user, minimal runtime dependencies, scan results, SBOM, provenance, owner and support window.
+
+~~~dockerfile
+FROM 123456789012.dkr.ecr.us-east-1.amazonaws.com/base-java21-build@sha256:REPLACE_BUILD_BASE_DIGEST AS build
+WORKDIR /src
+COPY gradlew settings.gradle build.gradle ./
+COPY gradle ./gradle
+RUN ./gradlew --no-daemon dependencies
+COPY src ./src
+RUN ./gradlew --no-daemon bootJar
+
+FROM 123456789012.dkr.ecr.us-east-1.amazonaws.com/base-java21@sha256:REPLACE_RUNTIME_BASE_DIGEST
+WORKDIR /app
+COPY --from=build --chown=10001:10001 /src/build/libs/app.jar /app/app.jar
+USER 10001:10001
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "/app/app.jar"]
+~~~
+
+Artifact gate:
+1. Build once from the approved source commit and push to the service's private ECR repository.
+2. Resolve and persist the image digest.
+3. Generate an SBOM (CycloneDX or SPDX) and provenance identifying source repository, commit, builder and invocation.
+4. Scan image and dependencies. Block critical/high findings according to policy; exceptions need owner, expiry and compensating controls.
+5. Sign the image and attach SBOM/provenance as OCI reference artifacts or the approved attestation store.
+6. Verify signature, provenance identity and vulnerability decision before opening a GitOps promotion PR.
+7. Re-scan on newly disclosed vulnerabilities; a previously approved image may be quarantined or blocked from new promotion.
+
+**Signing decision:** Amazon ECR supports AWS Signer managed signing and manual signing. Prefer managed signing where supported by the account/Region and required policy. If Meridian standardizes on Cosign, document trust root, keyless identity or KMS key, signature storage, verification policy and key recovery. Do not mix signing systems without defining the authoritative verifier. An existing signature is not equivalent to an enforced signature check.
+
+Admission policy verifies approved signer/identity and provenance before allowing production images. Test valid and deliberately unsigned/untrusted images in staging before production enforcement.
+
+ECR strategy:
+- One repository per service, immutable release tags and lifecycle rules retaining deployed digests and attestations.
+- Replicate images from us-east-1 to us-west-2; verify completion before DR promotion.
+- Keep payment repositories and policies inside the payments account; do not expose payment images broadly to non-payment accounts.
+- Spoke node roles receive read-only pull access to required repositories. Image pulls use node identity, not a broad application Pod Identity role.
+- Pull-through cache is for approved upstream base images; production workloads use Meridian-owned scanned digests.
+- Never expire an image while a cluster, rollback window or warm-standby environment may need it.
+
+### 21.7 Promotion bot and GitOps repository update
+
+The promotion bot is not an AWS principal. Use a GitHub App scoped to platform-gitops with contents read/write and pull_requests read/write only. It updates one service/environment values file and opens a PR. It must not merge production changes or bypass required checks.
+
+~~~yaml
+image:
+  repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/orders
+  digest: sha256:REPLACE_WITH_BUILD_DIGEST
+release:
+  sourceRepository: meridian/orders
+  sourceCommit: REPLACE_WITH_GIT_COMMIT
+  buildRun: REPLACE_WITH_GITHUB_RUN_ID
+  sbomReference: REPLACE_WITH_SBOM_REFERENCE
+  provenanceReference: REPLACE_WITH_PROVENANCE_REFERENCE
+~~~
+
+The chart consumes repository and digest; release metadata is retained for audit or annotations. Never store credentials, secret values or a mutable latest tag in Git.
+
+| Transition | Trigger | Evidence | Merge policy |
+|---|---|---|---|
+| Main → dev | Verified build | Tests, scans, digest, SBOM, provenance, signature | Bot PR; auto-merge after checks |
+| Dev → staging | Dev healthy 15 minutes | Smoke tests, service SLO, no rollback | Bot PR; auto-merge after checks |
+| Staging → prod | Bake and contract tests pass | Release evidence and owner approval | Human-reviewed production PR |
+| Prod use1 → usw2 | use1 canary and 30-minute bake pass | SLO health and ECR replication complete | Separate regional PR |
+| Payment production | Payment-specific release gate | Two-person approval and PCI evidence | Separate payments approval |
+
+Promotion is monotonic: an environment cannot advance to a digest that has not passed the prior gate. Rollback is a Git revert or reviewed digest reversion to the last known-good artifact; do not rebuild the old version. The bot compares current file content before writing and must not overwrite a newer release. Serialize promotions per service/environment.
+
+### 21.8 Argo CD hub topology and cluster registration
+
+**Blueprint reconciliation:** the PDF describes two hubs (argocd-nonprod and argocd-prod) and names separate management clusters. The eight-cluster inventory currently contains one platform-hub cluster. This implementation keeps eight clusters by running two isolated Argo CD installations on platform-hub as an ADR. This is not identical to the PDF's two-management-cluster topology. If independent hub failure domains are required, add two management clusters and revise cluster count, capacity, networking and cost before implementation.
+
+| Installation | Hosting | Managed spokes | Separation |
+|---|---|---|---|
+| argocd-nonprod | Dedicated isolated installation on platform-hub | dev, staging, perf | Nonprod repo credentials, RBAC and spoke role |
+| argocd-prod | Separate isolated installation on platform-hub | prod-apps-use1/usw2, prod-pay-use1/usw2 | Prod-only credentials, RBAC and spoke role |
+
+Two installations on one Kubernetes cluster do not provide host-cluster failure isolation. Back up both configurations and test rebuilding the hub from Terraform bootstrap plus Git. Keep an approved emergency deployment path.
+
+Each spoke has a dedicated argocd-spoke-deployer IAM role trusted only by its relevant hub role. The hub obtains short-lived credentials through an exec credential flow supported by the pinned Argo CD release and EKS authentication. The hub role can assume only exact spoke role ARNs; spoke Kubernetes RBAC grants only resources/namespaces allowed by AppProjects. Nonprod hub cannot assume production spoke roles. Payments role trusts only the production hub and remains inside the payments account boundary. Never distribute static kubeconfigs, long-lived tokens or cluster-admin credentials to GitHub Actions.
+
+**Bootstrap handoff**
+1. Terraform creates EKS, access entries, hub IAM role, spoke deployer roles and bootstrap namespaces.
+2. Terraform installs pinned Argo CD and creates only the root Application.
+3. Root Application reads protected platform-gitops.
+4. Argo creates its configuration, registers authorized spokes, then installs add-ons and service Applications.
+5. Terraform stops managing Kubernetes objects handed to Argo. One owner per object.
+6. Recovery rebuilds the hub from Terraform bootstrap and Git; it must not depend on a manually saved kubeconfig.
+
+### 21.9 GitOps repository structure and cluster metadata
+
+~~~text
+platform-gitops/
+  bootstrap/
+    nonprod-root.yaml
+    prod-root.yaml
+  clusters/
+    dev/cluster.yaml
+    staging/cluster.yaml
+    perf/cluster.yaml
+    prod-apps-use1/cluster.yaml
+    prod-apps-usw2/cluster.yaml
+    prod-pay-use1/cluster.yaml
+    prod-pay-usw2/cluster.yaml
+  projects/
+    nonprod.yaml
+    prod-apps.yaml
+    prod-payments.yaml
+  addons/
+    00-crds/
+    10-controllers/
+    20-policies/
+    30-observability/
+  apps/
+    orders/
+      base.yaml
+      values-dev.yaml
+      values-staging.yaml
+      values-prod-use1.yaml
+      values-prod-usw2.yaml
+    catalogue/
+    cart/
+  applicationsets/
+    addons.yaml
+    services-nonprod.yaml
+    services-prod-apps.yaml
+    services-prod-payments.yaml
+~~~
+
+Cluster metadata contains no credentials:
+
+~~~yaml
+name: prod-apps-use1
+environment: prod
+region: us-east-1
+account: prod-apps
+workload: apps
+compliance: standard
+clusterVersion: REPLACE_WITH_APPROVED_VERSION
+~~~
+
+Cluster labels are an authorization input. Only platform engineers may register clusters or change labels used by ApplicationSet selectors. A label change must not move a payment app into a non-payment cluster.
+
+### 21.10 ApplicationSets, AppProjects and sync safety
+
+Use separate generators and AppProjects for nonprod, non-payment production and payments. Do not use one wildcard project for every repository and cluster.
+
+Illustrative production ApplicationSet; validate generated names and exact fields against the pinned Argo CD release:
+
+~~~yaml
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: prod-apps-services
+  namespace: argocd-prod
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - matrix:
+        generators:
+          - clusters:
+              selector:
+                matchLabels:
+                  environment: prod
+                  workload: apps
+                  account: prod-apps
+          - git:
+              repoURL: https://github.com/meridian/platform-gitops.git
+              revision: main
+              directories:
+                - path: apps/*
+  template:
+    metadata:
+      name: '{{.name}}-{{.path.basename}}'
+    spec:
+      project: prod-apps
+      sources:
+        - repoURL: https://github.com/meridian/platform-charts.git
+          targetRevision: v2.7.0
+          path: charts/service
+          helm:
+            valueFiles:
+              - '$values/apps/{{.path.basename}}/base.yaml'
+              - '$values/apps/{{.path.basename}}/values-prod-{{.metadata.labels.region}}.yaml'
+        - repoURL: https://github.com/meridian/platform-gitops.git
+          targetRevision: main
+          ref: values
+      destination:
+        server: '{{.server}}'
+        namespace: '{{.path.basename}}'
+      syncPolicy:
+        automated:
+          enabled: true
+          prune: false
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=false
+          - ServerSideApply=true
+        retry:
+          limit: 3
+          backoff:
+            duration: 30s
+            factor: 2
+            maxDuration: 5m
+~~~
+
+Production pruning is disabled by default. Deleting a folder from Git must not silently delete production resources. Resource retirement uses a separate reviewed procedure. If pruning is enabled for a stateless app, document its exact scope and protect PVCs, namespaces, CRDs, databases and external-lifecycle resources. Do not enable allowEmpty for production.
+
+AppProject boundaries:
+- prod-apps reads only platform-charts and platform-gitops; targets only registered non-payment production clusters and approved namespaces; cannot create cluster-scoped RBAC or CRDs.
+- prod-payments targets only payment clusters/namespaces. Payment app folders have separate CODEOWNERS and two-person production review.
+- nonprod targets only dev/staging/perf.
+- Platform add-on projects alone can create CRDs, ClusterRoles, admission webhooks, StorageClasses and cluster-wide controllers.
+- Service projects cannot mutate ResourceQuota, LimitRange, NetworkPolicy or Pod Security configuration owned by platform.
+- Use explicit destination server/namespace allowlists. Do not assume wildcard destinations combined with negative namespace rules form a deny boundary.
+- Squad groups can view/sync only their own nonprod project. Production sync authority remains with the approved promotion and designated SRE/platform roles.
+
+### 21.11 Sync waves, add-on order and object ownership
+
+| Wave | Resources | Gate |
+|---:|---|---|
+| -3 | Namespaces, quotas, Pod Security labels, network baseline | Namespace policy exists |
+| -2 | CRDs and conversion prerequisites | CRDs established |
+| -1 | Controllers/operators (Karpenter, ESO, AWS LB Controller, Kyverno, ExternalDNS, KEDA) | Controllers/webhooks healthy |
+| 0 | Policies, issuers, telemetry collectors and shared services | Policy audit reviewed |
+| 1 | Service config, ExternalSecret references and service accounts | Secrets/identity resolve |
+| 2 | Application workloads and Services | Readiness and dependencies pass |
+| 3 | Rollouts, traffic exposure and post-sync verification | Analysis and ingress healthy |
+
+Install each controller's CRDs before its custom resources. Kyverno starts in audit mode; enforce only after violations and exceptions are reviewed.
+
+| Object | Sole owner |
+|---|---|
+| EKS, IAM, KMS, network, Pod Identity associations | Terraform |
+| Argo bootstrap installation/root Application | Terraform initially; Argo after handoff |
+| Platform controllers, CRDs, policies, shared namespaces | Platform Argo project |
+| Service Rollout/Deployment, Service, HPA, PDB | Service Application via golden-path chart |
+| Secret value | AWS Secrets Manager; ESO creates Kubernetes projection |
+| Database schema migration | Service migration process, not Argo pruning |
+| ALB and target groups | AWS Load Balancer Controller |
+| DNS records | ExternalDNS within hosted-zone allowlist |
+
+### 21.12 Golden-path chart contract
+
+The platform-charts repository publishes a versioned Helm chart. Each service supplies values rather than maintaining its own Deployment, Service, PDB and Rollout templates.
+
+~~~yaml
+service:
+  name: orders
+  owner: checkout
+  tier: 0
+  port: 8080
+image:
+  repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/orders
+  digest: sha256:REQUIRED_IMMUTABLE_DIGEST
+replicaPolicy:
+  min: 3
+  max: 60
+resources:
+  requests:
+    cpu: 500m
+    memory: 768Mi
+  limits:
+    cpu: "2"
+    memory: 2Gi
+availability:
+  disruptionBudget:
+    minAvailable: 2
+  topologySpread:
+    maxSkew: 1
+    zones: 3
+rollout:
+  strategy: canary
+  analysisProfile: tier-0
+~~~
+
+The chart fails rendering if digest is missing, repository is unapproved, resource requests are absent or Tier 0 availability requirements are unmet. Values cannot disable cluster security policy or create privileged pods.
+
+### 21.13 Progressive delivery with Argo Rollouts
+
+Argo Rollouts uses AWS Load Balancer Controller weighted target groups. Stable and canary Services select the appropriate ReplicaSets; Ingress references the Rollouts-managed traffic action. An ordinary Kubernetes Service alone does not provide weighted ALB routing.
+
+~~~yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: orders
+  namespace: orders
+spec:
+  replicas: 30
+  selector:
+    matchLabels: { app: orders }
+  template:
+    metadata:
+      labels: { app: orders }
+    spec:
+      serviceAccountName: orders
+      containers:
+        - name: orders
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/orders@sha256:REQUIRED_DIGEST
+          ports:
+            - { name: http, containerPort: 8080 }
+          readinessProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /live, port: http }
+            periodSeconds: 10
+  strategy:
+    canary:
+      stableService: orders-stable
+      canaryService: orders-canary
+      trafficRouting:
+        alb:
+          ingress: orders
+          servicePort: 80
+      steps:
+        - setWeight: 5
+        - pause: { duration: 5m }
+        - analysis:
+            templates:
+              - templateName: orders-release-health
+        - setWeight: 25
+        - pause: { duration: 10m }
+        - analysis:
+            templates:
+              - templateName: orders-release-health
+        - setWeight: 50
+        - pause: { duration: 10m }
+        - setWeight: 100
+~~~
+
+AnalysisTemplate contract (calibrate metric names, units and thresholds to actual service instrumentation and SLO):
+
+~~~yaml
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: orders-release-health
+  namespace: orders
+spec:
+  metrics:
+    - name: server-error-ratio
+      interval: 1m
+      count: 5
+      failureLimit: 1
+      successCondition: result[0] < 0.01
+      provider:
+        prometheus:
+          address: http://amp-proxy.observability:9090
+          query: |
+            sum(rate(http_server_requests_seconds_count{
+              service="orders",
+              rollouts_pod_template_hash="{{args.canary-hash}}",
+              status=~"5.."
+            }[2m]))
+            /
+            clamp_min(
+              sum(rate(http_server_requests_seconds_count{
+                service="orders",
+                rollouts_pod_template_hash="{{args.canary-hash}}"
+              }[2m])),
+              0.001
+            )
+    - name: p99-latency
+      interval: 1m
+      count: 5
+      failureLimit: 1
+      successCondition: result[0] < 0.6
+      provider:
+        prometheus:
+          address: http://amp-proxy.observability:9090
+          query: |
+            histogram_quantile(
+              0.99,
+              sum(rate(http_server_requests_seconds_bucket{
+                service="orders",
+                rollouts_pod_template_hash="{{args.canary-hash}}"
+              }[2m])) by (le)
+            )
+~~~
+
+This is a pattern, not a validated query: confirm instrumentation labels, histogram units, AMP query path, authentication proxy and low-traffic behavior. A zero-safe denominator does not make a low-sample canary statistically meaningful. Require minimum request volume or a longer analysis window for low-traffic services. Tier 2/3 may use shorter canaries or rolling updates when justified.
+
+On analysis failure, Rollouts aborts the canary and returns traffic to stable. Verify ALB target health, readiness gates and traffic weights before declaring rollback complete. Notify owner/on-call with the failed query and rollout revision. Database changes are separate: use backward-compatible expand/contract migrations before app rollout; canary rollback cannot reverse destructive schema changes.
+
+### 21.14 Release ordering across clusters and Regions
+
+1. Auto-promote to dev after artifact verification.
+2. Wait at least 15 minutes of healthy behavior; run smoke, contract and dependency checks.
+3. Promote the same digest to staging and run production-shaped tests.
+4. Open production GitOps PR; obtain service-owner approval and Tier 0 platform on-call approval. Payment services require separate two-person approval.
+5. Merge production PR and sync prod-apps-use1; run canary and service-specific bake.
+6. Observe a further 30-minute bake before regional promotion.
+7. Confirm ECR replication and data/config readiness in us-west-2; promote the same digest to prod-apps-usw2.
+8. Release payments only through its separate account, project, approval and change record.
+9. Never deploy both production Regions simultaneously. Stop on SLO burn, error/latency regression, dependency failure or incomplete replication.
+
+The blueprint's normal production window is weekdays 09:00–15:00 Eastern, with no Friday afternoon releases and peak-event freezes. Tier 0 hotfixes use the emergency change path with incident commander approval and retrospective review.
+
+### 21.15 Secrets, DNS, ingress and controller boundaries
+
+- Secrets Manager is the source of truth. Git contains ExternalSecret references, never secret values. ESO has a dedicated Pod Identity role scoped to exact secret ARNs.
+- AWS Load Balancer Controller has its own role and is limited to intended VPC/subnets, security-group tags and approved Ingress classes. Use private ALBs for internal services; public edge is CloudFront/WAF to approved ALB origins.
+- ExternalDNS uses a separate role per environment and explicit hosted-zone IDs. It may modify only approved record names/zones, not unrelated or payment zones.
+- ACM manages public edge certificates. cert-manager handles internal certificates and webhook needs; avoid competing public certificate lifecycles.
+- KEDA receives only metrics/queue permissions required by its scaler objects. Set replica bounds and queue-age alarms.
+- Kyverno is platform-owned. Test policies with fixtures and audit reports before enforcing.
+- OTel Collector, Prometheus agent and Fluent Bit have resource budgets, sampling/cardinality controls and explicit egress destinations.
+- Every controller has a dedicated service account and Pod Identity role. No broad shared platform-controller role.
+
+### 21.16 Drift, rollback and emergency operations
+
+Argo CD compares live state with Git. selfHeal is appropriate for application-owned resources, not permission to erase resources with external lifecycles. Keep production pruning disabled by default and use a reviewed decommission procedure.
+
+**Normal rollback**
+1. Identify last known-good image digest and GitOps commit.
+2. Revert the promotion commit or open a PR restoring the prior digest.
+3. Argo reconciles desired digest; Rollouts returns traffic to stable as configured.
+4. Verify error rate, latency, dependencies and customer-facing synthetic checks.
+5. Preserve failed/recovered release metadata, rollout analysis and incident timeline.
+
+**Emergency hotfix**
+- Incident commander records severity, reason, approver and scope.
+- Only the emergency release workflow/environment can promote a hotfix.
+- Build, scan, provenance and signature requirements remain; emergency approval may shorten review timing, not disable artifact trust.
+- Use a dedicated emergency GitOps PR and notify service/platform/security/payment stakeholders as applicable.
+- Reconcile the normal branch after restoration and conduct retrospective review.
+
+**Hub outage:** running workloads continue, but GitOps reconciliation and releases pause. Do not distribute static kubeconfigs. SRE rebuilds the hub from Terraform bootstrap, restores protected repo access, re-registers spokes and verifies root Applications. Direct emergency cluster action requires time-bound break-glass, full audit and immediate Git reconciliation.
+
+### 21.17 No-deploy validation and acceptance criteria
+
+Static CI checks (no AWS credentials or cluster access):
+- Validate workflow YAML and reusable workflow contracts.
+- Reject unpinned actions/workflows; require reviewed full commit SHAs.
+- Assert only build job has id-token: write; PR jobs have no AWS role.
+- Assert every OIDC trust has exact aud and sub conditions and each role is service-specific.
+- Assert ECR write policies target one repository; other roles are pull-only.
+- Assert production images use @sha256 digests, never latest or mutable release tags.
+- Validate Dockerfiles for approved base digests, non-root user and multi-stage build.
+- Validate SBOM/provenance outputs and signature-verification fixtures.
+- Validate promotion modifies only intended service/environment file.
+- Validate ApplicationSet output names/selectors against eight-cluster inventory.
+- Validate AppProject source/destination/resource allowlists and reject service cluster-scoped resources.
+- Validate prod, payments and nonprod selectors are mutually exclusive.
+- Validate production pruning safeguards, sync-wave order and single object ownership.
+- Validate Rollout/AnalysisTemplate schemas and PromQL against fixture metrics.
+- Reject GitOps secrets, kubeconfigs, AWS keys and tokens.
+
+Live acceptance tests required before production approval (not performed here):
+- A different GitHub repository cannot assume orders ECR push role; PR cannot obtain AWS write credentials.
+- Main build pushes one digest, creates SBOM/provenance and passes signature verification.
+- Unsigned/untrusted image is rejected by staging admission.
+- Promotion bot can update only allowed GitOps repository/files and cannot merge production PR.
+- Nonprod Argo cannot assume production spoke role; payment access is isolated.
+- Argo corrects a manually altered app field according to ownership policy.
+- Removing a production app folder does not delete protected resources.
+- Injected canary errors abort and return traffic to stable; healthy canary advances.
+- Same digest reaches both Regions; ECR replication completes before DR rollout.
+- Hub rebuild from Terraform bootstrap and Git restores applications.
+- Emergency release/rollback preserves audit evidence and artifact verification.
+
+### 21.18 Increment 4 completion gate
+
+- Service repos use protected branch rules and reusable platform-ci contract.
+- GitHub OIDC roles are scoped per repo/ref/environment and per ECR repository.
+- Ephemeral runner pools are separated by trust level; untrusted code cannot reach AWS.
+- One immutable ARM64 digest is built, scanned, attested and signed.
+- ECR lifecycle and cross-Region replication preserve deployed/rollback artifacts.
+- Promotion bot has GitOps PR permissions only and no cluster access.
+- GitOps has separate nonprod, prod-apps and prod-payments boundaries.
+- Two Argo installations and spoke access are isolated; shared-host-cluster ADR is accepted or replaced.
+- ApplicationSets and AppProjects restrict repository, destination and resource kinds.
+- Golden-path chart enforces immutable images, security defaults, resources and availability.
+- Canary analysis and abort behavior are tested against real metrics and ALB routing.
+- Regional ordering, bake periods, approvals and rollback evidence are documented.
+- No AWS resources, EKS objects, GitHub secrets, DNS records or live deployments are created or changed.
+
+**Status:** CI, artifact trust, GitOps promotion, Argo topology, progressive delivery, operating controls and acceptance gates documented. Examples remain implementation patterns until pinned action/controller/provider schemas, repository settings, IAM trust, chart rendering and integration tests are validated in a dedicated non-production environment.
+
+### 21.19 Primary references
+
+- [GitHub Actions OIDC with AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-hardening-deployments/oidc-in-aws)
+- [GitHub OIDC subject claims](https://docs.github.com/en/actions/reference/security/oidc)
+- [AWS IAM role for GitHub OIDC](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_create_for-idp_oidc.html)
+- [Amazon ECR image signing](https://docs.aws.amazon.com/AmazonECR/latest/userguide/image-signing.html)
+- [Amazon ECR private images and OCI artifacts](https://docs.aws.amazon.com/AmazonECR/latest/userguide/images.html)
+- [Argo CD automated sync and pruning](https://argo-cd.readthedocs.io/en/latest/user-guide/auto_sync/)
+- [Amazon EKS ApplicationSets](https://docs.aws.amazon.com/eks/latest/userguide/argocd-applicationsets.html)
+- [Argo Rollouts ALB traffic management](https://github.com/argoproj/argo-rollouts/blob/master/docs/features/traffic-management/alb.md)
+- [Argo Rollouts Prometheus analysis](https://argo-rollouts.readthedocs.io/en/stable/analysis/prometheus/)
