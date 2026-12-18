@@ -978,3 +978,16 @@ AWS documentation was checked for this chapter on 2026-12-18. Always re-check se
 **Next phase:** Phase 2 – IAM and Security Foundation
 
 Phase 2 may begin only when explicitly directed. The Master Progress Tracker is maintained as a separate project artifact. No AWS infrastructure deployment is claimed.
+
+
+## Account inventory reconciliation (authoritative clarification)
+
+The account-count language in this chapter must be read as two different lifecycle states, not as a single fixed count:
+
+- **Initial/core landing-zone footprint:** approximately 13 accounts in the recommended inventory (12 foundational/operational accounts plus a separate AFT management account).
+- **Mature reference organisation:** up to approximately 27 active accounts when up to 14 squad sandbox accounts are also provisioned (13 core + 14 sandboxes).
+- Suspended/retired accounts are tracked separately and are not included in the active count.
+
+The phrase “about 14 accounts” is an approximate initial/core planning description, not the mature organisation total. The exact initial account count must be reconciled against the final account table before Control Tower/AFT deployment; do not silently omit a security, log-archive, backup, payments or workload boundary to force a target count.
+
+Before account vending, publish a machine-readable account catalogue containing account logical name, OU, purpose, owner, email/alias convention, home Region, enabled Regions, delegated administrators, mandatory controls, network attachments, logging destinations, lifecycle state and recovery/closure procedure. Define and test account vending rollback and quarantine states.

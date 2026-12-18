@@ -1074,3 +1074,12 @@ Assume `us-east-1` is unavailable. List every dependency that must exist in `us-
 3. Before any real deployment, replace planning assumptions with approved inventories, ADRs, measured load, contractual service levels, cost baselines and formal security/compliance decisions.
 
 **Phase 15 documentation conclusion:** the Meridian programme has a dependency-ordered delivery plan, migration approach, team model, governance structure and explicit go-live evidence gates. This chapter does not certify that the platform is deployed or production-ready.
+
+
+## Account and platform topology reconciliation gate
+
+The “approximately 14 accounts” phrase in the initial foundation build scope refers to the approximate **core landing-zone footprint**, not the mature organisation with all squad sandboxes. Use Phase 1's clarified inventory: approximately 13 core accounts (12 foundational/operational plus separate AFT management) and up to 14 additional squad sandbox accounts, for up to approximately 27 active accounts before retired accounts. The account catalogue and Control Tower/AFT configuration must be reconciled before provisioning.
+
+The implementation critical path also includes an explicit approval gate for the EKS management topology. Phase 5's source-blueprint baseline is a single `platform-hub`; Phase 10 proposes `mgmt-nonprod` and `mgmt-prod`. The Platform Architecture Owner must approve one topology and synchronise the cluster inventory across Phases 5, 9, 10, 12 and 15 before building cluster modules or Argo CD registrations.
+
+Roadmap exit criteria must distinguish: (1) documentation reviewed, (2) infrastructure/application implementation complete, (3) automated and failure-injection tests passed, and (4) operational/go-live approval. A completed documentation chapter is not evidence of a deployed or production-ready platform.

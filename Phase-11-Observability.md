@@ -233,4 +233,238 @@ The blueprint estimates around 2 TB/day of application log volume before filteri
 | S3 cold archive | 1 year | Lower-cost audit/debug history; Parquet queryable with Athena |
 | CloudWatch Logs | Per log-group policy | AWS service/platform logs; set explicit retention rather than indefinite defaults |
 
-S3 lifecycle transition (for example to Glacier after 90 days) is
+S3 lifecycle transition (for example to an appropriate Glacier storage class after 90 days) is a cost-control option, not a universal default. Confirm minimum storage duration, retrieval latency and retrieval charges against audit and incident-response needs before enabling transitions. Define lifecycle rules by data classification and prefix, and test retrieval before declaring the archive operational.
+
+## 5. Distributed tracing
+
+### 5.1 Instrumentation contract
+
+Use OpenTelemetry APIs and SDKs in application code. Prefer automatic instrumentation for supported HTTP, database and messaging libraries, then add manual spans around business operations where framework instrumentation cannot express the customer journey.
+
+Every inbound request should:
+1. Extract W3C Trace Context from trusted upstream headers.
+2. Create a server span with a stable service and operation name.
+3. Propagate context through synchronous HTTP/gRPC calls and asynchronous message metadata.
+4. Create producer and consumer spans for Kafka workflows, preserving trace context across the message boundary.
+5. Record status and bounded attributes; never attach secrets, payment payloads, raw user identifiers or arbitrary request bodies.
+
+Use semantic conventions supported by the deployed SDK versions. Pin and test SDK and Collector versions together. Treat semantic-convention migrations as deliberate changes because they can break dashboards and alert queries.
+
+### 5.2 Span design and sampling
+
+Use normalised route names such as POST /checkout or GET /orders/{orderId}, not raw URLs containing identifiers. Attributes should be bounded and operationally useful: service, environment, Region, deployment version, normalised route, response status and dependency type. Keep high-cardinality values out of indexed span attributes unless the backend cost and privacy model explicitly permits them.
+
+Use head sampling for predictable baseline volume and tail sampling when decisions depend on the completed trace. A starting policy may retain all error traces, slow traces above an approved threshold, a small baseline percentage of successful traces, and selected synthetic and canary journeys. These are policy examples, not fixed percentages; derive values from traffic, backend capacity and cost.
+
+Ensure all spans for a trace reach the same tail-sampling decision point. Do not independently tail-sample each Collector replica. Load-test the decision window, memory use and peak spans per second.
+
+### 5.3 Collector topology and failure behaviour
+
+Use a node-level Collector DaemonSet for local collection and Kubernetes enrichment, and a gateway Deployment for central processing, tail sampling and export. Run gateways across at least three Availability Zones in production, with topology spread constraints, disruption budgets, resource requests/limits and autoscaling based on queue depth, CPU and memory.
+
+Configure bounded sending queues, exponential backoff with jitter, memory limiters, batching and exporter timeouts. Telemetry export must not block customer request processing. Define what is dropped first during sustained overload (for example debug logs and low-priority successful traces) and expose Collector self-telemetry for dropped spans, queue saturation, export failures and refused data.
+
+Do not assume an in-memory queue survives a gateway restart. If persistent buffering is required, document its storage, encryption, sizing, cleanup and recovery behaviour. Test exporter outage, gateway restart, node drain and sudden traffic spikes.
+
+## 6. Service-level objectives and error budgets
+
+SLOs describe customer outcomes, not infrastructure component uptime. Each service owner must define the eligible event population, measurement window, exclusions, data source and error-budget policy. The following are proposed starting points; they must be reconciled with Phase 0 service-tier targets and business requirements before approval.
+
+| Service tier | Availability SLO (rolling 28 days) | Latency SLO | Initial owner |
+|---|---:|---|---|
+| Tier 0: checkout and payment authorisation | 99.95% successful eligible requests | 99% within the approved Phase 0 target | Commerce / Payments |
+| Tier 1: orders, inventory, catalogue, identity | 99.9% successful eligible requests | 99% within the approved service-specific target | Owning product squad |
+| Tier 2: wishlist and supporting experiences | 99.5% successful eligible requests | Set a customer-journey target with product owner | Owning product squad |
+
+Phase 0 remains authoritative for latency targets until architecture owners resolve any inconsistencies. Do not copy illustrative values into production alert rules before approval.
+
+For a 99.9% SLO over a 28-day window, the error budget is 0.1% of eligible events. Calculate burn rate as observed error ratio divided by allowed error ratio. Use multi-window, multi-burn-rate alerts to detect both rapid outages and sustained degradation. Test thresholds against historical traffic to avoid noisy paging.
+
+Define an explicit error-budget policy: healthy budget permits normal release policy; rapid burn increases release scrutiny; exhausted budget pauses non-essential risky changes and prioritises reliability work; exceptions require an approver, reason, expiry and compensating controls. Measure customer-visible success at the edge rather than treating a dependency's availability as the application's SLO.
+
+## 7. Alerting and incident integration
+
+Every page must identify a customer-impacting symptom or a condition requiring immediate human intervention. Each alert definition must include a stable name, severity, service/environment/Region/owner labels, customer-impact description, dashboard and runbook links, threshold rationale, tested query and first response.
+
+Route production pages to the on-call schedule defined in Phase 14. Route lower-severity notifications to the owning service channel or ticket queue. Provide a fallback for unowned alerts and failed notification delivery. Keep routing configuration in version control and test it with synthetic alerts.
+
+Illustrative Alertmanager route structure (adapt to the deployed version and approved notification integrations):
+
+~~~yaml
+route:
+  receiver: platform-notifications
+  group_by: [alertname, service, environment]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity="page"
+        - environment="prod"
+      receiver: production-oncall
+    - matchers:
+        - severity="ticket"
+      receiver: service-ticket-queue
+receivers:
+  - name: platform-notifications
+  - name: production-oncall
+  - name: service-ticket-queue
+~~~
+
+The example omits credentials and provider-specific receiver configuration. Store integration secrets in the approved secret manager; never commit webhook URLs or API tokens. Validate configuration with the exact deployed version.
+
+Initial alert catalogue:
+
+| Signal | Trigger intent | Severity | First response |
+|---|---|---|---|
+| Tier 0 fast error-budget burn | Rapid customer-visible failure increase | Page | Check checkout SLO and current release |
+| Checkout latency objective breach | Latency outside approved target for sustained window | Page | Inspect traces, database and payment-provider latency |
+| Payment provider failures | Provider error/timeout rate rises beyond baseline | Page | Follow payments runbook and verify provider status |
+| Kafka consumer lag | Lag threatens order-processing freshness | Page/ticket by tier | Inspect consumer health, partition skew and downstream saturation |
+| Aurora connection exhaustion | Pool wait or connection use approaches safe limit | Page | Inspect pool budgets and database health |
+| Collector export failures | Sustained telemetry loss or queue saturation | Ticket/page by impact | Check Collector capacity and exporter availability |
+| Synthetic checkout failure | External journey fails across independent probes | Page | Confirm customer impact and regional scope |
+| Certificate or secret expiry | Renewal window is at risk | Ticket, escalating if critical | Rotate through approved automation |
+
+Thresholds must be derived from service baselines and SLOs. Every alert needs rule validation and an end-to-end notification test. Avoid paging on every pod restart, transient CPU spike or isolated dependency timeout.
+
+## 8. Dashboards and operational views
+
+Create a small set of standard, owned dashboards:
+
+1. Executive service health: SLO attainment, error-budget remaining, successful orders, checkout conversion and active incidents.
+2. Service RED: request rate, error ratio, latency distributions, saturation, build/version and Region.
+3. Dependency health: Aurora connections/latency/replica lag, Kafka lag, cache health, OpenSearch and external provider latency.
+4. Kubernetes platform: node and pod capacity, pending pods, restarts, HPA/KEDA state, Karpenter provisioning, network and ingress errors.
+5. Observability pipeline: scrape failures, active series, ingestion rate, dropped samples/spans/logs, Collector queues, export errors, indexing and storage.
+6. Synthetic/RUM: journey success, browser performance, geographic comparison and JavaScript error rate.
+7. Release health: deployment markers, canary weight, version comparison, SLO impact and rollback events.
+
+Each dashboard must show service, environment, Region, owner and last successful telemetry timestamp; display SLO and error-budget consumption; use consistent units; link to traces, logs and runbooks; distinguish no data from zero; avoid unbounded variables and expensive default queries; and annotate deployments, configuration changes and incidents. Keep dashboard definitions in version control.
+
+## 9. Synthetic monitoring and real-user monitoring
+
+CloudWatch Synthetics should exercise approved, non-destructive customer journeys from multiple Regions. A synthetic must never create real charges, consume real inventory or send customer communications. Use dedicated synthetic identities and test data, rotate credentials, and store secrets in Secrets Manager.
+
+Run probes at a cadence appropriate to the SLO and cost model. Alert on sustained failures across independent locations, not one isolated transient. Record journey step, Region, build/version and a safe correlation identifier. Synthetic results complement, but do not replace, real-user measurements.
+
+CloudWatch RUM or an approved equivalent should measure browser load, Core Web Vitals, JavaScript errors and user-perceived latency. Configure consent, sampling, data minimisation, retention and masking. Do not collect form contents, payment details, session replay or identifying values unless a formal privacy/security review explicitly approves the collection.
+
+## 10. Security, privacy and retention controls
+
+Telemetry is a data store and must be classified accordingly.
+
+- Define an allowlist of fields for logs, metrics and spans; denylist-only filtering is insufficient.
+- Redact secrets and personal/payment data before telemetry leaves the workload boundary.
+- Encrypt in transit and at rest; use customer-managed KMS keys where required by data classification and account design.
+- Scope IAM roles to exact workspaces, log groups, S3 prefixes and KMS keys. Separate writer, reader, administrator and audit roles.
+- Restrict Grafana data-source permissions by team and environment.
+- Keep payments telemetry inside its approved security boundary unless a documented exception permits a redacted export.
+- Apply S3 bucket policies, public-access blocks, lifecycle rules and access logging.
+- Define deletion, legal hold, audit retention and data-subject request handling with Security and Privacy.
+- Review OpenSearch snapshots, S3 archive encryption, KMS rotation and key-deletion safeguards.
+- Do not assume trace or request IDs are anonymous if they can be joined to identity data elsewhere.
+
+Retention targets are proposals. Data owners, Security and Legal must approve retention by data class and purpose. Verify lifecycle transitions, retrieval time and costs before relying on cold data during an incident.
+
+## 11. Capacity, cost and resilience
+
+Measure telemetry volume per service and environment. Build a monthly cost model from actual samples/second, active series, log GB/day, trace spans/second, retention, OpenSearch storage/compute, S3 requests/retrieval, cross-Region transfer and Grafana users. Attribute costs to service teams where possible.
+
+Control cost through metric cardinality budgets, removal of unused series, log-level defaults, sampling, duplicate-ingestion prevention, bounded trace attributes, hot/cold retention tiers, recording rules, query limits, per-team ingestion budgets and anomaly alerts.
+
+Resilience requirements:
+- Collectors buffer bounded bursts and shed low-priority telemetry safely.
+- Observability failure must not take down application request paths.
+- Dashboards and alert delivery have a documented degraded mode.
+- Critical service alerting must not rely solely on the component being monitored.
+- Preserve an independent path for platform and security-critical alarms.
+- Back up dashboards, rules, configuration and required metadata.
+- Document Region failure behaviour and telemetry visibility during a primary-Region outage.
+
+## 12. Runbooks and failure scenarios
+
+| Scenario | Detection | Immediate response | Recovery evidence |
+|---|---|---|---|
+| AMP ingestion stops | Missing samples, scrape failures, remote-write errors | Check targets, Collector health, IAM and workspace limits | Confirm new samples and quantify any gap |
+| Collector saturation | Queue growth, refused/dropped spans, OOM restarts | Check traffic, tail-sampling memory and exporter latency | Scale gateway and verify drop counters |
+| Tempo/S3 export failure | Exporter errors and trace search gaps | Check S3 access, KMS, network and backend health | Restore export and verify complete traces |
+| OpenSearch unhealthy | Cluster health, indexing rejection, query latency | Check storage, JVM, shard pressure and ingestion burst | Restore capacity and verify index freshness |
+| Alert notifications fail | Synthetic alert not delivered | Check routing config, credentials and provider status | Verify primary and fallback routes |
+| Grafana unavailable | Dashboard synthetic check fails | Use direct service APIs/CloudWatch and independent alert route | Restore workspace and verify data sources |
+| Sensitive data detected | DLP/security finding or audit | Stop or quarantine affected pipeline; notify Security/Privacy | Remove/expire affected data per incident process and document scope |
+| SLO dashboard has no data | Missing telemetry indicator | Treat as unknown, not healthy; check pipeline first | Restore telemetry and verify source reliability |
+
+Runbooks must specify read-only diagnostics first, the owner to contact, safe rollback steps and evidence to capture. Commands that delete indices, change retention, restart production collectors or modify alert routing require an approved change procedure.
+
+## 13. Implementation sequence and acceptance criteria
+
+Delivery sequence:
+1. Approve telemetry classification, account/workspace boundaries, IAM roles, KMS keys and retention owners.
+2. Deploy one supported collection path per signal; validate metadata, redaction, queue limits and self-monitoring.
+3. Add standard RED metrics, structured logs and trace propagation to one representative service in each language.
+4. Configure AMP, Grafana, OpenSearch, Tempo and S3 archive with least-privilege access.
+5. Approve SLOs, create recording/alert rules and verify routing to Phase 14 on-call.
+6. Deploy safe synthetics and privacy-reviewed RUM.
+7. Expose stable canary metrics/traces for Phase 10 analysis; missing or stale telemetry must fail analysis closed.
+8. Run failure-injection, load, retention, restore and cost tests before production handover.
+
+Acceptance checklist:
+- [ ] Service owners and telemetry data owners are recorded.
+- [ ] Account, Region, workspace, KMS and payments-boundary decisions are approved.
+- [ ] Metric/log/trace schemas are documented and tested in each supported language.
+- [ ] Sensitive-field tests prove redaction happens before export.
+- [ ] Cardinality and ingestion budgets are measured under representative peak load.
+- [ ] Collector capacity, memory limits, queues, retries and loss behaviour are load-tested.
+- [ ] Trace context crosses HTTP and asynchronous messaging boundaries.
+- [ ] Tail sampling retains error/slow traces and produces complete traces during gateway scaling.
+- [ ] SLO definitions, eligible events, windows and error budgets are approved.
+- [ ] Alert rules pass validation and test notifications reach primary and fallback routes.
+- [ ] Dashboards show no-data state, deployment annotations and runbook links.
+- [ ] Synthetic journeys are non-destructive and RUM privacy controls are approved.
+- [ ] OpenSearch/S3/CloudWatch retention and lifecycle policies are tested, including retrieval.
+- [ ] Backup/restore and Region-failure procedures are exercised.
+- [ ] Telemetry cost is measured and attributed; budget alerts are active.
+- [ ] Phase 10 canary analysis fails closed on absent or stale telemetry.
+- [ ] Phase 14 on-call owners accept alerts and runbooks.
+- [ ] Implementation evidence (PRs, test reports, dashboards, alert tests, restore reports and cost baseline) is linked here.
+
+## 14. Decisions required before production
+
+| Decision | Required owner(s) | Why it cannot be assumed |
+|---|---|---|
+| Central vs per-account AMP/Grafana/OpenSearch/Tempo topology | Platform + Security | Determines trust boundaries, data transfer, cost and failure domains |
+| Payments telemetry export allowlist | Payments + Security + Privacy | Prevents sensitive telemetry leaving the approved boundary |
+| Final SLOs and Phase 0 latency reconciliation | Product + service owners | Determines alert thresholds and release/error-budget policy |
+| Trace backend and tail-sampling ownership | Platform | Determines scaling, retention, operations and cost |
+| Log archive retention and Glacier class | Security + Legal + Finance | Retrieval needs and legal requirements vary by data class |
+| RUM provider, consent and sampling | Product + Privacy + Security | Browser telemetry may contain personal information |
+| Alerting provider and escalation policy | Operations / Phase 14 owner | Must match actual on-call schedules and fallback ownership |
+| Cost allocation and telemetry budgets | FinOps + service owners | Prevents unbounded ingestion and shared-cost ambiguity |
+
+## 15. Handover contract to adjacent phases
+
+- Phase 5 (EKS): cluster/node/pod telemetry, Collector deployment model, capacity and upgrade compatibility.
+- Phase 6 (data): database, cache and streaming dependency metrics; no sensitive query or payload logging.
+- Phase 7 (containers): standard instrumentation and health endpoints in approved templates.
+- Phase 8 (CI): validate metric names, alert rules, dashboards, Collector configuration and privacy policies.
+- Phase 9 (application deployment): templates include RED metrics, structured logs, trace propagation, probes and resource profiles.
+- Phase 10 (CD/GitOps): canary analysis uses stable SLO-aligned metrics; missing/stale data is a failed analysis, not a pass.
+- Phase 12 (DR): observability availability and telemetry visibility during Region failover are part of recovery exercises.
+- Phase 13 (FinOps): ingestion and backend costs are measured and allocated.
+- Phase 14 (operations): alert routing, runbooks, incident evidence and escalation ownership are accepted before go-live.
+- Phase 16 (troubleshooting): diagnostic procedures link to the dashboards and runbooks defined here.
+
+## 16. References
+
+- [Amazon Managed Service for Prometheus User Guide](https://docs.aws.amazon.com/prometheus/latest/userguide/what-is-Amazon-Managed-Service-Prometheus.html)
+- [Amazon Managed Grafana User Guide](https://docs.aws.amazon.com/grafana/latest/userguide/)
+- [AWS Distro for OpenTelemetry](https://aws-otel.github.io/docs/)
+- [OpenTelemetry documentation](https://opentelemetry.io/docs/)
+- [Prometheus alerting rules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/)
+- [Prometheus recording rules](https://prometheus.io/docs/prometheus/latest/configuration/recording_rules/)
+- [Amazon CloudWatch Synthetics](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Synthetics_Canaries.html)
+- [Amazon CloudWatch RUM](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-RUM.html)
+
+---
+**Document status:** design chapter; implementation and acceptance checklist remain unverified until evidence is linked.

@@ -1,7 +1,7 @@
 # Phase 10 – CD and GitOps
 
 > **Project:** Meridian Commerce Platform  
-> **Phase:** 10 of 17  
+> **Phase:** 10 of 18  
 > **Documentation status:** Complete for this chapter; implementation and production validation remain open  
 > **Primary Region:** `us-east-1`  
 > **DR Region:** `us-west-2`  
@@ -1295,3 +1295,12 @@ Phase 10 documents the Meridian CD/GitOps model from the approved GitOps pull re
 - Argo Rollouts analysis: https://argoproj.github.io/argo-rollouts/features/analysis/
 - Argo Rollouts AWS ALB traffic routing: https://argoproj.github.io/argo-rollouts/features/traffic-management/alb/
 - Argo Rollouts FAQ: https://argoproj.github.io/argo-rollouts/FAQ/
+
+
+## Management-cluster topology decision required
+
+This chapter uses `mgmt-nonprod` and `mgmt-prod` as Argo CD management-cluster names. Phase 5's baseline inventory instead names one `platform-hub` cluster in `shared-services/us-east-1`. The two descriptions are not yet reconciled.
+
+Treat the two management-cluster names as **proposed topology**, not deployed infrastructure. Before creating Argo CD registrations or Terraform modules, obtain an architecture decision choosing either the Phase 5 shared hub or separate non-production/production hubs. Record the account and Region for each hub, environment isolation, IAM trust, cluster-scoped permissions, DR and recovery, upgrade ownership and operating cost. Update Phase 5's canonical inventory and this chapter in the same change.
+
+Regardless of topology, enforce Argo CD AppProject source/destination/resource allowlists, least-privilege cluster credentials, explicit prune/self-heal policy, protected GitOps branches and an emergency recovery path. Canary analysis must fail closed on absent, stale or invalid telemetry; Phase 11 is the source of truth for the telemetry contract.

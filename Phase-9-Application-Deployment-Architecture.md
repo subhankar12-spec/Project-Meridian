@@ -1,7 +1,7 @@
 # Phase 9 – Application Deployment Architecture
 
 > **Project:** Meridian Commerce Platform  
-> **Phase:** 9 of 17  
+> **Phase:** 9 of 18  
 > **Status:** Documentation chapter – complete; implementation validation remains open  
 > **Primary Region:** `us-east-1`  
 > **Warm-standby DR Region:** `us-west-2`  
@@ -1122,3 +1122,8 @@ Phase 10 will define Argo CD hub/spoke architecture, ApplicationSets, AppProject
 ---
 
 **Roadmap integrity:** exactly 18 phases, Phase 0 through Phase 17. Phase 17 remains the final phase. No Phase 18 exists.
+
+
+## Cluster placement dependency
+
+The canonical EKS cluster inventory and management-cluster decision are owned by Phase 5. Do not infer that the Argo CD management clusters named in Phase 10 exist simply because this chapter describes an application deployment target. Before implementation, resolve the single `platform-hub` versus separate `mgmt-nonprod` / `mgmt-prod` proposal, then use the approved cluster names, account and Region consistently in Helm values, Argo CD destinations, IAM trust and runbooks. Application deployment configuration must not create or silently redefine platform clusters.

@@ -1500,3 +1500,17 @@ AWS documentation and Karpenter references consulted on 18 December 2026. Re-che
 ---
 
 **End of Phase 5 – Compute Platform (EKS).**
+
+
+## Cluster inventory authority and Phase 10 reconciliation
+
+The cluster inventory in this chapter is the canonical **baseline inventory described by the source blueprint**. It currently identifies `platform-hub` in `shared-services/us-east-1` as the Argo CD hub and shared platform cluster, alongside the workload clusters listed in the table above.
+
+Phase 10 introduces `mgmt-nonprod` and `mgmt-prod` names for Argo CD management. Those clusters are **not part of the baseline inventory above** and must not be treated as already approved or deployed. Before implementation, the Platform Architecture Owner must choose one explicit topology:
+
+1. retain the single `platform-hub` and define environment isolation, blast-radius controls and access boundaries; or
+2. formally add separate non-production and production management clusters, with account, Region, ownership, node pools, DR posture, Argo CD registration and cost implications recorded.
+
+Do not operate two competing cluster inventories. Once approved, update this table and the Phase 9, 10, 12 and 15 references together.
+
+For each approved cluster, record account, Region, purpose, environment, node groups/Karpenter pools, system workload isolation, minimum capacity after one-AZ loss, Argo CD ownership, upgrade policy, backup/restore approach and DR status. Prove capacity and scheduling through load and AZ-failure tests; node-count estimates are planning inputs, not validated capacity.
