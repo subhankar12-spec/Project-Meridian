@@ -1126,4 +1126,9 @@ Phase 10 will define Argo CD hub/spoke architecture, ApplicationSets, AppProject
 
 ## Cluster placement dependency
 
-The canonical EKS cluster inventory and management-cluster decision are owned by Phase 5. Do not infer that the Argo CD management clusters named in Phase 10 exist simply because this chapter describes an application deployment target. Before implementation, resolve the single `platform-hub` versus separate `mgmt-nonprod` / `mgmt-prod` proposal, then use the approved cluster names, account and Region consistently in Helm values, Argo CD destinations, IAM trust and runbooks. Application deployment configuration must not create or silently redefine platform clusters.
+The canonical EKS cluster inventory is owned by Phase 5. The PDF's EKS inventory lists one `platform-hub` (Section 6.1, page 37), while its GitOps section describes `mgmt-nonprod` and `mgmt-prod` (Section 10.1, pages 62–63). Follow the shared project rule:
+
+- The practical lab uses one small `platform-hub` and one sample workload cluster (or local Kind before AWS).
+- The production target uses separate non-production and production Argo CD hubs, managing the workload clusters listed in Phase 5.
+
+Do not invent additional workload cluster names in application values or ApplicationSet selectors. Production cluster destinations must include both payments Regions (`prod-pay-use1` and `prod-pay-usw2`) as well as both application Regions. The payments workloads remain isolated from the non-payment application cluster and account. Any change to this inventory must be made in Phases 5, 9, 10, 12 and 15 together.

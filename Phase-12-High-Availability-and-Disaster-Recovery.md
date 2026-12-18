@@ -1050,3 +1050,10 @@ This chapter documents Meridian's Multi-AZ and warm multi-Region architecture, d
 - Business approval of measured RTO/RPO.
 
 **Next phase:** Phase 13 – Cost Optimisation (FinOps).
+
+
+## Implementation scope and cluster inventory alignment
+
+For the practical lab, do not build the full regional recovery topology. Prove one local or sandbox service recovery first: restore its database backup, redeploy its known-good image and verify its health endpoint. Record the actual restore duration and data-loss window; do not claim the Meridian production RTO/RPO from a lab test.
+
+The production target retains the four workload clusters in Phase 5 (apps and payments in both Regions). Its Argo CD management plane follows the two-hub production model in Phase 10. A regional DR claim requires a timed exercise covering compute, data, DNS/routing, secrets/KMS, artifacts, GitOps access, dependencies and an authorised failover/failback—not merely a running secondary EKS cluster.

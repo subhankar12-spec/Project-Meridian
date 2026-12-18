@@ -917,3 +917,21 @@ The wishlist walkthrough introduces a wishlist-owned Aurora PostgreSQL schema/da
 The walkthrough describes a multi-platform/ARM64-compatible artifact. The example build command must actually produce the platforms claimed: a command that specifies only `--platform linux/arm64` produces an ARM64 target, not a multi-platform manifest. For a genuine multi-platform image, configure Buildx with the required target list (for example `linux/amd64,linux/arm64`), verify that the builder supports both targets, publish the manifest list, and test pulls/runs on each target architecture. If only ARM64 is intended, narrow the prose to say ARM64-only.
 
 The release evidence must preserve one immutable image digest from CI through the GitOps change and Argo CD deployment. Record source commit, workflow run, build provenance/signature, image digest, chart/config revision, canary result and rollback evidence. A mutable tag alone is not sufficient release identity.
+
+
+## Practical implementation boundary
+
+This walkthrough should be implemented as **one service, not all 45 services**. Use the Wishlist example as the sample service only if its persistence decision is explicitly treated as a lab choice; it does not approve a sixth production Aurora cluster.
+
+For a low-complexity first pass, prove this sequence in local tooling before adding AWS resources:
+
+1. Run the service and its unit tests locally.
+2. Build the container and verify it runs as a non-root user.
+3. Run the CI checks and record the image digest.
+4. Deploy the service to a local Kubernetes cluster.
+5. Reconcile it with one Argo CD hub.
+6. Change the image digest through a Git commit and verify rollout health.
+7. Revert the Git change and verify the previous known-good digest returns.
+8. Capture logs, metrics, a smoke-test result and the rollback result.
+
+Only after this local slice works should the same steps be repeated on a small AWS sandbox. Keep all production-scale elements as documented target design until there is a tested reason and budget to implement them. A completed walkthrough is evidence of the sample path only; it is not evidence that all 45 services, all accounts or regional DR are implemented.

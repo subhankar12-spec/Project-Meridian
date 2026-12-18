@@ -1504,13 +1504,13 @@ AWS documentation and Karpenter references consulted on 18 December 2026. Re-che
 
 ## Cluster inventory authority and Phase 10 reconciliation
 
-The cluster inventory in this chapter is the canonical **baseline inventory described by the source blueprint**. It currently identifies `platform-hub` in `shared-services/us-east-1` as the Argo CD hub and shared platform cluster, alongside the workload clusters listed in the table above.
+The PDF contains two different levels of management-cluster detail. Its EKS inventory (Section 6.1, PDF page 37) lists one `platform-hub` in `shared-services/us-east-1`. Its GitOps section (Section 10.1, PDF pages 62–63) describes two dedicated management clusters: `mgmt-nonprod` and `mgmt-prod`.
 
-Phase 10 introduces `mgmt-nonprod` and `mgmt-prod` names for Argo CD management. Those clusters are **not part of the baseline inventory above** and must not be treated as already approved or deployed. Before implementation, the Platform Architecture Owner must choose one explicit topology:
+Do not pretend these are the same topology. Use the following deliberately simple split:
 
-1. retain the single `platform-hub` and define environment isolation, blast-radius controls and access boundaries; or
-2. formally add separate non-production and production management clusters, with account, Region, ownership, node pools, DR posture, Argo CD registration and cost implications recorded.
+- **Practical lab:** one small `platform-hub` for the single lab environment. This keeps the learning path affordable and avoids introducing a second control plane before there is a demonstrated need.
+- **Production target:** two hubs as described in PDF Section 10.1: `mgmt-nonprod` manages dev/staging/perf; `mgmt-prod` manages all four production workload clusters. Both run in `shared-services`. This is the more explicit production GitOps design and is not a claim that the PDF's EKS inventory is already reconciled.
 
-Do not operate two competing cluster inventories. Once approved, update this table and the Phase 9, 10, 12 and 15 references together.
+Before production provisioning, update the cluster inventory to include both hubs, their account/Region, node capacity, access roles, backup/rebuild path, Argo CD registrations and cost. Keep workload cluster names from Section 6.1: `prod-apps-use1`, `prod-apps-usw2`, `prod-pay-use1`, and `prod-pay-usw2`. Do not create production clusters merely to complete the lab.
 
-For each approved cluster, record account, Region, purpose, environment, node groups/Karpenter pools, system workload isolation, minimum capacity after one-AZ loss, Argo CD ownership, upgrade policy, backup/restore approach and DR status. Prove capacity and scheduling through load and AZ-failure tests; node-count estimates are planning inputs, not validated capacity.
+For each cluster, record account, Region, purpose, node pools, minimum capacity after one-AZ loss, Argo CD owner, upgrade policy, recovery method and measured test evidence. Node counts in the blueprint are planning estimates, not validated capacity.

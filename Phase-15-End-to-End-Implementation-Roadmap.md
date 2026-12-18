@@ -1069,6 +1069,26 @@ Assume `us-east-1` is unavailable. List every dependency that must exist in `us-
 
 ## 21. Recommended next steps
 
+### 21.1 Keep the first implementation small
+
+The full Meridian target is intentionally much larger than a sensible first build. Do not try to implement 45 services, 14+ AWS accounts, four production clusters, five data stores and regional DR as one exercise.
+
+Build one thin vertical slice in this order, documenting commands and results in the existing phase files:
+
+1. **Local application:** one small service with a health endpoint and one automated test. Build and run it with Docker.
+2. **Container quality:** add a multi-stage Dockerfile, non-root runtime, image scan and immutable image digest. Verify locally.
+3. **CI:** add one GitHub Actions workflow that runs tests, builds the image and publishes it only after a protected-branch merge. Use OIDC for AWS access when publishing to ECR; do not store AWS access keys in GitHub.
+4. **Infrastructure:** start with one sandbox VPC and the minimum networking required. Use Terraform plan first, inspect the plan, then apply only after checking the expected cost.
+5. **Runtime:** deploy the service to local Kind first. Add one small EKS cluster only when the Kubernetes workflow is proven and the budget permits.
+6. **GitOps:** install one Argo CD instance and deploy the same service from Git. Demonstrate drift detection and a Git-based rollback.
+7. **Data:** connect one disposable database, run a forward-compatible schema migration and prove the service still works after an application rollback.
+8. **Operations:** add a dashboard, one actionable alert, a backup and a restore exercise. Save command output and test evidence.
+
+**Definition of done for this first slice:** a clean checkout can reproduce the local build and tests; CI produces a traceable immutable image; GitOps deploys the intended digest; the service passes a smoke test; rollback works; and the evidence is recorded. This is the first meaningful implementation milestone—not production readiness.
+
+Keep the production-only controls (multi-account Control Tower/AFT, payments isolation, two Argo CD hubs, multi-Region data replication, PCI evidence and 30-minute regional RTO) as later milestones. Do not simulate completion with unchecked boxes or screenshots of configuration alone.
+
+
 1. Use Phase 16 to create the operational troubleshooting procedures that support the failure scenarios and gates defined here.
 2. Keep Phase 17 as the final integrated walkthrough, showing one application from developer commit through production, monitoring, incident response and rollback.
 3. Before any real deployment, replace planning assumptions with approved inventories, ADRs, measured load, contractual service levels, cost baselines and formal security/compliance decisions.
@@ -1080,6 +1100,6 @@ Assume `us-east-1` is unavailable. List every dependency that must exist in `us-
 
 The “approximately 14 accounts” phrase in the initial foundation build scope refers to the approximate **core landing-zone footprint**, not the mature organisation with all squad sandboxes. Use Phase 1's clarified inventory: approximately 13 core accounts (12 foundational/operational plus separate AFT management) and up to 14 additional squad sandbox accounts, for up to approximately 27 active accounts before retired accounts. The account catalogue and Control Tower/AFT configuration must be reconciled before provisioning.
 
-The implementation critical path also includes an explicit approval gate for the EKS management topology. Phase 5's source-blueprint baseline is a single `platform-hub`; Phase 10 proposes `mgmt-nonprod` and `mgmt-prod`. The Platform Architecture Owner must approve one topology and synchronise the cluster inventory across Phases 5, 9, 10, 12 and 15 before building cluster modules or Argo CD registrations.
+The implementation path uses one `platform-hub` for the practical lab and retains `mgmt-nonprod` plus `mgmt-prod` as the production target described in PDF Section 10.1. The source PDF's EKS inventory (page 37) and GitOps topology (pages 62–63) are not fully aligned; preserve that source discrepancy in the ADR and validate the production cluster inventory before provisioning.
 
 Roadmap exit criteria must distinguish: (1) documentation reviewed, (2) infrastructure/application implementation complete, (3) automated and failure-injection tests passed, and (4) operational/go-live approval. A completed documentation chapter is not evidence of a deployed or production-ready platform.
