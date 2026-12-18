@@ -1200,7 +1200,7 @@ terraform {
     aws = {
       source  = "hashicorp/aws"
       # Replace with the centrally approved exact provider pin.
-      version = ">= 5.90, < 6.0"
+      version = ">= 6.59, < 7.0"
     }
   }
 }
@@ -4107,6 +4107,7 @@ The guide is now a substantial end-to-end production-scale reference, but it is 
 | Finding | Risk | Correction |
 |---|---|---|
 | EKS module 21.29.0 used the wrong encryption input name | Terraform module input mismatch | Use encryption_config for module 21.29.0 |
+| AWS provider constraint excluded v6.59 required by EKS module 21.29.0 | Module/provider dependency conflict; init fails | Raise shared AWS provider floor to 6.59 and commit the generated lockfile after compatibility validation |
 | Earlier EKS example used v20 argument names while the main example used v21 | Conflicting implementation contracts | Align both examples to v21.29.0 names |
 | Karpenter EC2NodeClass selected a custom AMI ID without amiFamily | Karpenter cannot infer Bottlerocket bootstrap behavior | Set amiFamily: Bottlerocket and validate AMI compatibility |
 | Karpenter discovery tags differed from VPC tags | Karpenter may find no eligible subnet/security group | Normalize apps primary discovery tag to prod-apps-use1 |
@@ -4411,7 +4412,7 @@ A Route 53 health check is not a substitute for ARC safety rules or data-writer 
 
 ### 25.7 Terraform and static validation contract
 
-Pin Terraform, Terragrunt, provider and module versions. A lower-bound provider constraint is not reproducible. The approved pipeline must:
+Pin Terraform, Terragrunt, provider and module versions. The EKS module 21.29.0 requires AWS provider 6.59 or later; a provider constraint capped below 6.0 makes the documented module set unsatisfiable. The shared provider constraint is therefore raised to >= 6.59, < 7.0. Commit the generated .terraform.lock.hcl from the approved toolchain after validating every module; the constraint alone does not pin a provider build. A lower-bound provider constraint is not reproducible. The approved pipeline must:
 - run terraform fmt -check -recursive;
 - run terraform init -backend=false and terraform validate for standalone modules;
 - run terragrunt hclfmt --check and a no-apply Terragrunt validation path with mocked dependency outputs where supported;
