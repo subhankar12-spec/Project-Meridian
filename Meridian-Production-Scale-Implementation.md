@@ -4246,6 +4246,188 @@ The module interface and provider schema must be checked against the exact lockf
 
 The example's SRE cluster-admin association is a platform role, not a standing human permission set. Human access should be just-in-time and least-privilege. Developer access is view-only and namespace-scoped; do not grant developers cluster-admin. Use custom Kubernetes RBAC groups when AWS-managed access policies are too broad.
 
+### 20.3.1 Build one EKS cluster in dependency order
+
+The Terraform module in 20.3 describes the shape of a cluster. This subsection explains how the pieces depend on one another. Use `prod-apps-use1` as the example target, but do not create it: the same pattern is reviewed separately for every cluster in the fleet. The account, Region, VPC, subnets, KMS key and IAM roles must come from approved earlier implementation increments—not from values guessed while writing the cluster stack.
+
+#### Before Terraform is allowed to manage the cluster
+
+The cluster stack has prerequisites in other parts of the platform. Treat each as a separately reviewed contract.
+
+| Dependency | What must already exist | Evidence to collect |
+|---|---|---|
+| Account baseline | Correct AWS account, OU, guardrails, execution role, CloudTrail/Config and required service quotas | Account ID/OU/owner record; baseline readiness report |
+| Region | Region enabled and approved for this workload | Approved Region inventory |
+| Network | VPC, private subnets in three AZs, route tables, DNS support, cluster/node security-group design and required VPC endpoints | CIDR/subnet map; route and endpoint review; free-IP capacity |
+| Encryption | Customer-managed KMS key for Kubernetes secret encryption, with key policy and rotation/ownership approved | Key ARN, policy review and key-owner record |
+| IAM | EKS cluster role, managed-node role and narrowly scoped operator/automation roles | Trust-policy review and IAM Access Analyzer findings |
+| State | Remote Terraform backend, encryption, locking and isolated state key for this cluster | Backend initialization evidence and state-access negative test |
+| Version matrix | Supported Kubernetes version and compatible add-on/controller versions | Reviewed compatibility matrix from 20.2 |
+
+Do not proceed if a prerequisite is merely described in a ticket but has no owner, approved identifier and validation evidence. For example, a private subnet with no route to the required AWS service endpoints can produce a cluster that exists but cannot bootstrap its nodes or controllers.
+
+#### The dependency sequence
+
+The following order separates AWS infrastructure from Kubernetes objects. This matters because Terraform cannot reliably configure a Kubernetes provider against a cluster that has not yet been created and made reachable.
+
+| Order | Layer | Creates or configures | Must be true before the next layer |
+|---:|---|---|---|
+| 1 | Account and network inputs | Reads approved account, VPC, private subnet, security-group and endpoint IDs | IDs belong to the intended account and Region; all three AZs are represented |
+| 2 | Encryption and IAM | KMS key reference, EKS cluster role, node role and policy attachments | Trust principals and permissions pass review; no broad administrator policy |
+| 3 | EKS control plane | Cluster, private API endpoint, control-plane logging, secret encryption and access-entry authentication | Cluster reaches ACTIVE; private DNS/API path works from approved operator network |
+| 4 | Initial compute | Small managed system node group on private subnets | Nodes join and become Ready; system capacity is not starved by application workloads |
+| 5 | Core managed add-ons | VPC CNI, CoreDNS, kube-proxy, EBS CSI and Pod Identity Agent at compatible pinned versions | Add-ons report ACTIVE/healthy; DNS and pod networking tests pass |
+| 6 | Cluster access | Explicit access entries and namespace-scoped Kubernetes RBAC | Approved SRE/operator access succeeds; unapproved role access is denied |
+| 7 | Capacity automation | Karpenter controller role, interruption queue, NodeClass and NodePool | Controller is healthy; test workload schedules only onto approved capacity |
+| 8 | Platform controls | Admission, policy engine, observability agents, secrets integration and GitOps bootstrap | Policies enforce; telemetry arrives; ownership transfers cleanly to Argo CD |
+| 9 | Workload onboarding | Namespaces, quotas, network policies and service Applications | Workload-specific readiness, security and rollback gates pass |
+
+**Important:** this is the logical dependency order, not a claim that every item belongs in one Terraform state. Keep foundational network, IAM, cluster and Kubernetes add-on ownership in separate state boundaries where that reduces blast radius and prevents provider bootstrap cycles. The repository's exact module/state layout must be reviewed before implementation.
+
+#### Step 1 — establish the cluster input contract
+
+Create an environment-specific input record from approved inventory. Do not place credentials or secret values in this file.
+
+Illustrative input file: `infra-live/prod-apps/us-east-1/20-eks/cluster.auto.tfvars`
+
+```hcl
+cluster_name             = "prod-apps-use1"
+environment              = "prod"
+aws_region               = "us-east-1"
+kubernetes_version       = "REPLACE_WITH_APPROVED_SUPPORTED_VERSION"
+vpc_id                   = "vpc-REPLACE_WITH_APPROVED_ID"
+app_subnet_ids           = [
+  "subnet-REPLACE_AZ_A",
+  "subnet-REPLACE_AZ_B",
+  "subnet-REPLACE_AZ_C"
+]
+eks_secrets_kms_key_arn  = "arn:aws:kms:us-east-1:123456789012:key/REPLACE"
+sre_platform_role_arn    = "arn:aws:iam::123456789012:role/meridian-prod-sre"
+developer_role_arn       = "arn:aws:iam::123456789012:role/meridian-prod-readonly"
+```
+
+The values above are deliberately placeholders. The subnet IDs must resolve to private subnets in three distinct Availability Zones in the `prod-apps` account. Do not commit a real account identifier or environment secret into a public repository. In a private implementation repository, source non-secret identifiers from the approved inventory/state outputs and validate them before planning.
+
+A useful preflight checklist is:
+
+- [ ] The AWS caller identity is the intended Terraform execution role in the intended account.
+- [ ] The selected Region is `us-east-1` for this cluster.
+- [ ] The VPC ID belongs to that account and Region.
+- [ ] Exactly the approved private subnet set is supplied and spans three AZs.
+- [ ] The KMS key is enabled and its key policy permits the EKS service path and approved administrators.
+- [ ] The cluster role trust policy trusts the EKS service, not human users or application pods.
+- [ ] The node role has only the permissions required for worker-node operation and approved add-ons.
+- [ ] The remote state key is unique to this cluster and access is limited to its owning pipeline/team.
+
+#### Step 2 — create the cluster control plane, then wait for readiness
+
+Use the EKS module pattern in 20.3 with the reviewed module/provider lockfile. Keep the cluster endpoint private. Enable the required control-plane logs and envelope encryption for Kubernetes Secrets. The cluster's AWS IAM role is assumed by the EKS service; it is not the role that application pods use to call AWS APIs.
+
+A successful Terraform plan is not proof that the control plane is reachable. The post-creation acceptance checks for a real non-production integration run would include:
+
+```bash
+aws sts get-caller-identity
+
+aws eks describe-cluster \
+  --name prod-apps-use1 \
+  --region us-east-1 \
+  --query 'cluster.{status:status,version:version,endpoint:endpoint,logging:logging.clusterLogging}'
+
+aws eks list-access-entries \
+  --cluster-name prod-apps-use1 \
+  --region us-east-1
+```
+
+Expected observations: the caller is the approved role/account; cluster status is `ACTIVE`; the version matches the approved matrix; the endpoint is private-only; required log types are enabled; and access entries contain only approved principals. These are commands for a separately approved integration environment, not commands to run against production as part of this no-deploy exercise.
+
+If the cluster is ACTIVE but the API cannot be reached, investigate private DNS resolution, VPN/Direct Connect/TGW routes, security-group rules and the operator's source network. Do not temporarily enable public endpoint access to bypass the problem.
+
+#### Step 3 — bring up only the initial system capacity
+
+The EKS control plane is managed by AWS; it does not itself provide worker capacity for CoreDNS, networking agents or controllers. The initial managed system node group supplies a small, stable foundation. Keep it separate from Karpenter-managed application capacity.
+
+The example in 20.3 uses three system nodes as a starting pattern, not a final sizing result. Confirm the chosen architecture is supported by every required add-on and controller. The example uses ARM-based Bottlerocket; do not mix ARM nodes with x86-only images or unverified DaemonSets. If an application requires another architecture, declare that requirement in its scheduling constraints and provide a compatible NodePool.
+
+In a real integration test, verify:
+- The managed node group reaches ACTIVE and instances register with the expected labels.
+- Nodes are Ready and distributed across the intended AZs.
+- Core system pods have sufficient requests and are not blocked by the system-node taint.
+- Node security groups permit only the documented control-plane, DNS and service paths.
+- The private subnets have enough IP headroom for nodes, pods and load-balancer targets.
+
+A node group that is ACTIVE while nodes remain NotReady is not a successful cluster bootstrap. Inspect node events, kubelet/bootstrap logs, subnet IP availability, security-group paths, IAM permissions and API endpoint reachability.
+
+#### Step 4 — install core add-ons in a controlled order
+
+Use the add-on compatibility matrix from 20.2 and the detailed configuration in 20.4. Pin versions; never let a production plan silently select the newest add-on release. Confirm the VPC CNI configuration before increasing pod density or enabling network policy.
+
+The initial acceptance order is:
+1. VPC CNI is healthy and pods receive routable addresses from the intended subnet design.
+2. CoreDNS is healthy and pods can resolve approved internal names.
+3. kube-proxy is healthy and Service networking works.
+4. EBS CSI is healthy and a disposable test PVC can bind in an approved test cluster.
+5. Pod Identity Agent is healthy and a dedicated test workload can obtain only its intended role credentials.
+
+Do not test credential access by printing credentials into logs or terminal transcripts. Test authorization by calling a harmless, explicitly permitted API operation and a second operation that must be denied; retain only the API result and CloudTrail evidence, never the secret credential material.
+
+#### Step 5 — prove human and automation access boundaries
+
+Create access entries only for named roles in the approved access matrix. EKS authentication answers who may authenticate; Kubernetes RBAC and EKS access policies determine what that principal may do. Avoid a single shared administrator role for developers, CI, Argo CD and Karpenter.
+
+Required negative tests include:
+- A developer role cannot list Secrets or create workloads in another squad's namespace.
+- A CI plan role cannot mutate Kubernetes resources.
+- A GitOps deployment role cannot administer cluster-scoped resources unless a specific reviewed platform Application requires it.
+- A payments principal cannot access the non-payment cluster, and an apps principal cannot administer payments.
+- A removed/expired access entry no longer grants cluster access after the approved revocation process completes.
+
+Record the expected denial as a successful security test. Do not “fix” a denied test by broadening the role until it passes.
+
+#### Step 6 — hand off to Karpenter and GitOps without split ownership
+
+Keep the initial system node group available for critical system pods. Karpenter's controller needs its own Pod Identity or approved IAM role, interruption handling and narrowly scoped EC2 launch permissions. Its NodePools/EC2NodeClasses must constrain instance families, architectures, capacity types, subnets, security groups, AMIs, labels and taints to the approved fleet design.
+
+After Karpenter and the core add-ons are healthy, bootstrap Argo CD using the controlled management-cluster process in Section 21. Define a clear ownership handoff:
+- Terraform owns AWS resources and the bootstrap boundary.
+- Argo CD owns Kubernetes add-ons and workload manifests after handoff.
+- Karpenter owns the EC2 capacity it provisions through its NodePools.
+- Application teams own service-level resources within approved namespace boundaries.
+
+Never have Terraform and Argo CD continuously reconcile the same Kubernetes object. That creates competing controllers and unpredictable drift correction.
+
+#### Step 7 — produce a cluster acceptance record
+
+For each of the nine production clusters, retain a review record with these fields:
+
+| Evidence | Required result |
+|---|---|
+| Identity | Account, Region, cluster ARN and execution-role identity match inventory |
+| Network | Private API reachable only from approved paths; subnet/AZ and endpoint checks pass |
+| Encryption/logging | Secret encryption key and required control-plane logs are configured |
+| Access | Approved roles work at intended scope; negative access tests are denied |
+| Nodes | System nodes Ready across intended AZs; architecture and taints match design |
+| Add-ons | Pinned versions and health status match the compatibility matrix |
+| Pod networking/DNS | Disposable test pod obtains expected network identity and resolves approved names |
+| Workload identity | Allowed API call succeeds; disallowed API call is denied |
+| Capacity | Karpenter provisions only approved capacity; interruption/disruption behavior is tested |
+| Operations | Dashboards, alerts, upgrade owner, recovery owner and support runbook are recorded |
+
+For `mgmt-nonprod` and `mgmt-prod`, add Argo controller reconciliation load, repository availability, spoke connectivity, backup/restore and management-cluster recovery evidence. Do not assume the workload-cluster acceptance record is sufficient for a management hub.
+
+#### No-deploy validation for this repository
+
+The following checks are safe static/documentation checks when run in a local copy with the required tools installed. They do not contact AWS or create resources:
+
+```bash
+terraform fmt -check -recursive
+terraform -chdir=infra-live/prod-apps/us-east-1/20-eks init -backend=false
+terraform -chdir=infra-live/prod-apps/us-east-1/20-eks validate
+```
+
+The directory above is a proposed future implementation-repository path, not a directory currently present in this documentation repository. Therefore these commands cannot be reported as passing here. When the actual Terraform files exist, initialize against a mocked/local validation configuration or the approved remote backend as appropriate; never use `-backend=false` as evidence that remote state, locking or IAM access works.
+
+For the current documentation-only PR, validate the code fences, heading order, links and consistency with the nine-cluster inventory. A future implementation repository must additionally run provider/module schema checks, policy tests, plan review and non-production integration tests. Production apply remains outside this guide's scope.
+
 ### 20.4 EKS add-ons and VPC CNI
 
 Install core managed add-ons before compute. Pin exact add-on versions in the environment's compatibility manifest.
