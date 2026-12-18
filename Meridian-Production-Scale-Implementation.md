@@ -1198,6 +1198,448 @@ AFT account requests and customizations rely on AFT-generated repository context
 - SCP tests prove intended denials and required platform/service workflows remain allowed.
 - Terraform plan-only output is reviewed and archived with account ID, commit SHA, AFT release and approval metadata. AFT supports plan-only customization runs; this project must not invoke an apply run.
 
+
+### 18.10.1 Build a local account-request preflight — complete worked example
+
+The preceding workflow described which checks should exist, but did not give a beginner a complete, runnable example. This subsection fills that gap without pretending to provision an AWS account.
+
+#### What this exercise proves — and what it does not
+
+AFT consumes account requests through its own versioned Terraform module and pipeline contract. Before a request reaches AFT, Meridian should independently validate the business intent: who owns the account, which OU it belongs in, which customization it requests, and whether its metadata is complete.
+
+We will create a small local preflight tool using JSON and jq. It validates the request manifest before a human reviewer translates an approved request into the exact account-request module interface for the pinned AFT release.
+
+This is deliberately a **preflight validator**, not an AFT replacement:
+
+- It does not call AWS APIs, create an account, enroll an account in Control Tower, or run Terraform.
+- It does not prove that an OU exists in the live Organization. It checks the approved OU allowlist recorded in the manifest.
+- It does not prove that the AFT customization pipeline will succeed.
+- It gives the platform team repeatable rejection of malformed requests before privileged account vending begins.
+
+#### Understand the data flow first
+
+~~~text
+Squad request
+    |
+    v
+accounts.json  ---->  validate-account-manifest.sh
+                            |
+                    +-------+-------+
+                    |               |
+                 valid           invalid
+                    |               |
+                    v               v
+             human review       reject + fix
+                    |
+                    v
+       map approved request to pinned AFT
+                    |
+                    v
+          protected AFT request pipeline
+                    |
+                    v
+        account provisioning + baseline
+~~~
+
+The manifest is the business-level source of truth for the request. The validator is a local guardrail. AFT remains the account-provisioning engine.
+
+#### Prerequisites
+
+Use a Linux shell such as Ubuntu 24.04 or WSL Ubuntu. Install jq using the operating-system package manager if it is not already present:
+
+~~~bash
+sudo apt-get update
+sudo apt-get install --yes jq
+jq --version
+~~~
+
+Expected output is a jq version string, for example:
+
+~~~text
+jq-1.7
+~~~
+
+The exact patch version can differ. This exercise uses jq features available in commonly supported jq 1.6+ releases. No AWS credentials, Terraform installation, or network access are required.
+
+#### Create the exercise directory
+
+~~~bash
+mkdir -p meridian-account-preflight
+cd meridian-account-preflight
+~~~
+
+The directory will contain:
+
+~~~text
+meridian-account-preflight/
+├── accounts.json
+├── validate-account-manifest.sh
+└── test-account-manifest.sh
+~~~
+
+| File | Responsibility |
+|---|---|
+| accounts.json | Example desired account requests and approved OU/customization allowlists |
+| validate-account-manifest.sh | Validates structure, uniqueness, allowed values and Meridian-specific rules |
+| test-account-manifest.sh | Runs positive and negative tests without contacting AWS |
+
+These are exercise files to create in your local workspace. They are not claimed to exist in the GitHub repository merely because their contents are documented here.
+
+#### File 1 — accounts.json
+
+Create the file with the following complete content. The email addresses use the reserved example.invalid domain and must never be replaced with real personal data in this learning exercise.
+
+~~~json
+{
+  "schema_version": "1.0",
+  "approved_organizational_units": [
+    "Workloads-Prod",
+    "Workloads-NonProd",
+    "Sandbox"
+  ],
+  "approved_customizations": [
+    "prod",
+    "payments",
+    "nonprod",
+    "sandbox"
+  ],
+  "accounts": [
+    {
+      "module_name": "dev_squad_alpha",
+      "account_email": "aws-meridian-dev-alpha@example.invalid",
+      "account_name": "meridian-dev-alpha",
+      "organizational_unit": "Workloads-NonProd",
+      "customization": "nonprod",
+      "owner": "squad-alpha",
+      "cost_center": "cc-2001",
+      "data_classification": "internal",
+      "primary_region": "us-east-1",
+      "dr_region": "us-west-2",
+      "pci_scope": false,
+      "monthly_budget_usd": 500
+    },
+    {
+      "module_name": "prod_apps",
+      "account_email": "aws-meridian-prod-apps@example.invalid",
+      "account_name": "meridian-prod-apps",
+      "organizational_unit": "Workloads-Prod",
+      "customization": "prod",
+      "owner": "platform",
+      "cost_center": "cc-1001",
+      "data_classification": "confidential",
+      "primary_region": "us-east-1",
+      "dr_region": "us-west-2",
+      "pci_scope": false,
+      "monthly_budget_usd": 25000
+    },
+    {
+      "module_name": "prod_payments",
+      "account_email": "aws-meridian-prod-payments@example.invalid",
+      "account_name": "meridian-prod-payments",
+      "organizational_unit": "Workloads-Prod",
+      "customization": "payments",
+      "owner": "payments-platform",
+      "cost_center": "cc-1002",
+      "data_classification": "restricted",
+      "primary_region": "us-east-1",
+      "dr_region": "us-west-2",
+      "pci_scope": true,
+      "monthly_budget_usd": 15000
+    },
+    {
+      "module_name": "sandbox_checkout",
+      "account_email": "aws-meridian-sandbox-checkout@example.invalid",
+      "account_name": "meridian-sandbox-checkout",
+      "organizational_unit": "Sandbox",
+      "customization": "sandbox",
+      "owner": "squad-checkout",
+      "cost_center": "cc-3014",
+      "data_classification": "internal",
+      "primary_region": "us-east-1",
+      "dr_region": "us-west-2",
+      "pci_scope": false,
+      "monthly_budget_usd": 300
+    }
+  ]
+}
+~~~
+
+Read one object before continuing. The first account requests a development account owned by squad-alpha, placed in Workloads-NonProd, using the nonprod customization, with the two Regions and budget recorded. It does not grant the squad permissions. Permissions are established separately through IAM Identity Center permission sets, IAM roles and organization guardrails.
+
+The allowlists are explicit. If an OU or customization is not listed, the preflight rejects it rather than guessing.
+
+#### File 2 — validate-account-manifest.sh
+
+Create the validator:
+
+~~~bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+manifest="accounts.json"
+if [[ "$#" -gt 0 ]]; then
+  manifest="$1"
+fi
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+command -v jq >/dev/null 2>&1 || fail "jq is required; install jq 1.6 or newer"
+[[ -f "$manifest" ]] || fail "manifest not found: $manifest"
+
+# Distinguish invalid JSON from valid JSON with an invalid contract.
+jq empty "$manifest" 2>/dev/null || fail "manifest is not valid JSON"
+
+# Validate the top-level contract and ensure at least one account is present.
+jq -e '
+  (.schema_version == "1.0") and
+  ((.approved_organizational_units | type) == "array") and
+  ((.approved_customizations | type) == "array") and
+  ((.accounts | type) == "array") and
+  ((.accounts | length) > 0)
+' "$manifest" >/dev/null || fail "invalid top-level manifest structure"
+
+# Check uniqueness separately so the error identifies the duplicate field.
+for field in module_name account_email account_name; do
+  jq -e --arg field "$field" '
+    [.accounts[] | .[$field]] as $values
+    | (($values | length) == ($values | unique | length))
+  ' "$manifest" >/dev/null || fail "duplicate value found for $field"
+done
+
+# Validate every account against the Meridian request contract.
+jq -e '
+  def nonempty_string:
+    (type == "string") and (length > 0);
+
+  all(.accounts[];
+    (.module_name | nonempty_string) and
+    (.account_email | test("^[^@[:space:]]+@example\\.invalid$")) and
+    (.account_name | test("^meridian-[a-z0-9-]{3,40}$")) and
+    (.organizational_unit as $ou
+      | (.approved_organizational_units | index($ou)) != null) and
+    (.customization as $custom
+      | (.approved_customizations | index($custom)) != null) and
+    (.owner | nonempty_string) and
+    (.cost_center | test("^cc-[0-9]{4}$")) and
+    (.data_classification as $class
+      | ["internal", "confidential", "restricted"] | index($class) != null) and
+    (.primary_region == "us-east-1") and
+    (.dr_region == "us-west-2") and
+    (.pci_scope | type == "boolean") and
+    (.monthly_budget_usd | type == "number" and . > 0)
+  )
+' "$manifest" >/dev/null || fail "one or more account records violate the request contract"
+
+# Sandbox accounts have a fixed cap in this blueprint.
+jq -e '
+  all(.accounts[];
+    if .organizational_unit == "Sandbox"
+    then (.customization == "sandbox" and .monthly_budget_usd == 300 and .pci_scope == false)
+    else true
+    end
+  )
+' "$manifest" >/dev/null || fail "sandbox account must use sandbox customization, USD 300 budget and pci_scope=false"
+
+# The payments account must carry the payments-only security metadata.
+jq -e '
+  all(.accounts[];
+    if .account_name == "meridian-prod-payments"
+    then (
+      .organizational_unit == "Workloads-Prod" and
+      .customization == "payments" and
+      .data_classification == "restricted" and
+      .pci_scope == true
+    )
+    else true
+    end
+  )
+' "$manifest" >/dev/null || fail "payments account is missing required payments security metadata"
+
+# Do not allow a non-payments account to opt into PCI scope accidentally.
+jq -e '
+  all(.accounts[];
+    if .account_name != "meridian-prod-payments"
+    then .pci_scope == false
+    else true
+    end
+  )
+' "$manifest" >/dev/null || fail "PCI scope is reserved for the explicitly named payments account in this exercise"
+
+count="$(jq '.accounts | length' "$manifest")"
+printf 'PASS: %s account request(s) satisfy the Meridian preflight contract\n' "$count"
+printf 'NOTE: this validates local request metadata only; no AWS or AFT operation was performed\n'
+~~~
+
+Make it executable and run it:
+
+~~~bash
+chmod +x validate-account-manifest.sh
+./validate-account-manifest.sh accounts.json
+~~~
+
+Expected output:
+
+~~~text
+PASS: 4 account request(s) satisfy the Meridian preflight contract
+NOTE: this validates local request metadata only; no AWS or AFT operation was performed
+~~~
+
+Understand the shell elements:
+
+- set -Eeuo pipefail makes the script fail on command errors, unset variables and failures inside pipelines. This prevents a failed jq check from being silently ignored.
+- command -v jq checks the dependency before the validator uses it.
+- jq empty checks JSON syntax without changing the file.
+- The uniqueness checks prevent two requests from reusing the same Terraform module name, root email or account name.
+- The all(...) expressions require every account object to satisfy the rules.
+- The sandbox and payments checks encode Meridian-specific policy rather than generic AWS requirements.
+- The script deliberately does not call terraform, aws, aft or any network endpoint.
+
+The example.invalid email check is a training guardrail. A real account-vending workflow must validate that the root email is organization-controlled, unique and usable through an approved process; a local regular expression cannot prove mailbox ownership.
+
+#### File 3 — test-account-manifest.sh
+
+A validator is not trustworthy merely because the happy path passes. Test that it rejects bad requests too.
+
+Create the test runner:
+
+~~~bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+validator="./validate-account-manifest.sh"
+source_manifest="./accounts.json"
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "$tmpdir"' EXIT
+
+[[ -x "$validator" ]] || {
+  printf 'FAIL: validator is missing or not executable\n' >&2
+  exit 1
+}
+
+expect_pass() {
+  local name="$1"
+  local file="$2"
+  if "$validator" "$file" >"$tmpdir/output" 2>&1; then
+    printf 'PASS: %s\n' "$name"
+  else
+    cat "$tmpdir/output" >&2
+    printf 'FAIL: expected valid case: %s\n' "$name" >&2
+    exit 1
+  fi
+}
+
+expect_fail() {
+  local name="$1"
+  local file="$2"
+  if "$validator" "$file" >"$tmpdir/output" 2>&1; then
+    printf 'FAIL: expected rejection: %s\n' "$name" >&2
+    exit 1
+  else
+    printf 'PASS: rejected invalid case: %s\n' "$name"
+  fi
+}
+
+cp "$source_manifest" "$tmpdir/valid.json"
+expect_pass "approved sample manifest" "$tmpdir/valid.json"
+
+# Duplicate the first account's email on the second account.
+jq '.accounts[1].account_email = .accounts[0].account_email' \
+  "$source_manifest" >"$tmpdir/duplicate-email.json"
+expect_fail "duplicate root email" "$tmpdir/duplicate-email.json"
+
+# Point an account at an OU that is not in the approved allowlist.
+jq '.accounts[0].organizational_unit = "Unapproved-OU"' \
+  "$source_manifest" >"$tmpdir/unknown-ou.json"
+expect_fail "unknown organizational unit" "$tmpdir/unknown-ou.json"
+
+# Remove a required owner field.
+jq '.accounts[0] |= del(.owner)' \
+  "$source_manifest" >"$tmpdir/missing-owner.json"
+expect_fail "missing account owner" "$tmpdir/missing-owner.json"
+
+# Break the sandbox budget rule.
+jq '(.accounts[] | select(.organizational_unit == "Sandbox") | .monthly_budget_usd) = 450' \
+  "$source_manifest" >"$tmpdir/wrong-sandbox-budget.json"
+expect_fail "sandbox budget above the blueprint cap" "$tmpdir/wrong-sandbox-budget.json"
+
+# Remove the PCI flag from the payments account.
+jq '(.accounts[] | select(.account_name == "meridian-prod-payments") | .pci_scope) = false' \
+  "$source_manifest" >"$tmpdir/payments-not-pci.json"
+expect_fail "payments account missing PCI scope" "$tmpdir/payments-not-pci.json"
+
+printf 'All local account-manifest tests passed.\n'
+~~~
+
+Run the tests:
+
+~~~bash
+chmod +x test-account-manifest.sh
+./test-account-manifest.sh
+~~~
+
+Expected output:
+
+~~~text
+PASS: approved sample manifest
+PASS: rejected invalid case: duplicate root email
+PASS: rejected invalid case: unknown organizational unit
+PASS: rejected invalid case: missing account owner
+PASS: rejected invalid case: sandbox budget above the blueprint cap
+PASS: rejected invalid case: payments account missing PCI scope
+All local account-manifest tests passed.
+~~~
+
+If a test fails, do not edit the test merely to make the output green. Inspect the generated invalid JSON and the validator rule that should reject it. A negative test must prove a guardrail, not merely execute a script.
+
+#### Map a validated request to AFT — do not confuse the two schemas
+
+After local validation and human approval, an authorized engineer maps one manifest record to the exact request module interface supported by the pinned AFT release.
+
+For example, account_name, account_email, organizational_unit, owner and customization correspond conceptually to the AFT AccountName, AccountEmail, ManagedOrganizationalUnit, metadata tags/custom fields and account_customizations_name inputs shown earlier.
+
+This is a **field-mapping contract**, not an executable Terraform module call. AFT's actual module source, variable names, generated provider/backend templates and supported customization hooks must come from the pinned upstream AFT release. Never invent a local module source or assume that a JSON key can be passed directly to AFT.
+
+| Manifest field | AFT request concept | Review question |
+|---|---|---|
+| module_name | Terraform module block name | Is it unique within the request root? |
+| account_email | AccountEmail | Is it unique and organization-controlled? |
+| account_name | AccountName | Does it follow the naming convention? |
+| organizational_unit | ManagedOrganizationalUnit | Does the OU exist and have the required Control Tower baseline? |
+| owner, cost_center, data_classification | account_tags / custom_fields | Are values required, approved and traceable? |
+| customization | account_customizations_name | Does the folder exist in the pinned customization repository? |
+| pci_scope | custom_fields / payments controls | Is the security owner approval attached? |
+| monthly_budget_usd | Baseline input | Does the account type have the correct budget policy? |
+
+#### Troubleshooting the local exercise
+
+| Symptom | Likely cause | What to check |
+|---|---|---|
+| jq is not found | jq is not installed or PATH is incomplete | Run jq --version and install the package |
+| manifest is not valid JSON | Missing comma, quote or closing brace | Run jq empty accounts.json and inspect the reported line/column |
+| duplicate value found | Two records reuse an identifier | Search module_name, account_email and account_name values |
+| invalid account records | A required field is missing or has the wrong format | Compare the record with the sample contract and validator predicates |
+| sandbox rule fails | Sandbox budget/customization/PCI metadata is inconsistent | Check all three sandbox-specific fields |
+| payments rule fails | Payments metadata is incomplete or applied to the wrong account | Check OU, customization, classification and PCI flag together |
+| positive test fails | The sample file or validator was changed incorrectly | Run the validator directly and inspect its error |
+| negative test unexpectedly passes | A policy rule is missing or too permissive | Inspect the relevant jq predicate; add a regression test |
+
+#### Completion evidence
+
+Keep the following evidence with the learning exercise:
+
+- The reviewed accounts.json manifest.
+- The exact validator and test-runner contents.
+- jq --version output.
+- The positive validation output.
+- The complete negative-test output.
+- A reviewer-approved field mapping to the pinned AFT request interface.
+
+This proves that request metadata can be checked locally. It does **not** prove that Control Tower is configured, an OU exists, AFT is healthy, an AWS account was created, or a baseline was applied. Those require a separately approved AWS integration exercise, which is outside Meridian's current no-deploy scope.
+
+
 ### 18.11 Increment 1 completion gate
 
 Increment 1 is complete only when all evidence exists:
