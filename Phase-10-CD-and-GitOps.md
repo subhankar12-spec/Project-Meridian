@@ -1309,6 +1309,6 @@ Use one hub for the practical lab and retain the two-hub model as the production
 | Practical lab | One `platform-hub` | One sandbox environment; lowest operational and cost overhead |
 | Production | `mgmt-nonprod` and `mgmt-prod` in `shared-services` | Separate non-production and production control planes; production hub manages all four production workload clusters |
 
-This resolves what to build first without rewriting the PDF's production design. Phase 5 and Phase 15 use the same distinction. The two-hub production topology still requires capacity, IAM trust, cluster registrations, backup/rebuild, access boundaries and cost validation before deployment.
+This resolves what to build first without rewriting the PDF's production design. The production target has nine EKS clusters: two management clusters plus the seven workload clusters (dev, staging, perf and four production clusters). The PDF does not unambiguously assign Regions or node capacity to both management clusters; approve those values, network placement, IAM trust, cluster registrations, backup/rebuild, access boundaries and cost before deployment. Phase 5 and Phase 15 use the same distinction.
 
 Regardless of hub count, enforce AppProject source/destination/resource allowlists, least-privilege cluster credentials, protected GitOps branches and an emergency recovery path. Canary analysis must fail closed when telemetry is absent, stale or invalid. Do not claim that either hub topology is deployed until its bootstrap and recovery tests have passed.
