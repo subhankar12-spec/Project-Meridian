@@ -7692,11 +7692,20 @@ The IAM role trust policy must trust the EKS Pod Identity service principal and 
       "Action": [
         "sts:AssumeRole",
         "sts:TagSession"
-      ]
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:SourceOrgId": "o-REPLACE_WITH_ORG_ID",
+          "aws:RequestTag/kubernetes-namespace": "orders",
+          "aws:RequestTag/kubernetes-service-account": "orders"
+        }
+      }
     }
   ]
 }
 ```
+
+For a multi-account organization, add the confused-deputy protection condition `aws:SourceOrgId` using the actual AWS Organizations ID. The example below also constrains the EKS session tags to the `orders` namespace and ServiceAccount. Replace the organization placeholder; do not remove these conditions without a reviewed security decision. AWS documents these condition keys for restricting which namespace and ServiceAccount can use a Pod Identity role. <https://docs.aws.amazon.com/eks/latest/userguide/pod-id-role.html>
 
 The role's permissions policy is separate from its trust policy:
 
