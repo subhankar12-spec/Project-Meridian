@@ -419,6 +419,7 @@ An IAM OIDC provider for token.actions.githubusercontent.com must exist with aud
         "ecr:PutImage",
         "ecr:UploadLayerPart",
         "ecr:BatchGetImage",
+        "ecr:DescribeImages",
         "ecr:GetDownloadUrlForLayer"
       ],
       "Resource": "arn:aws:ecr:AWS_REGION:AWS_ACCOUNT_ID:repository/meridian-catalog"
@@ -480,7 +481,6 @@ jobs:
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
       ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
-      AWS_ACCOUNT_ID: "ACCOUNT_ID"
     steps:
       - uses: actions/checkout@v4
         with:
