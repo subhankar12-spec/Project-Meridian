@@ -1641,6 +1641,311 @@ Keep the following evidence with the learning exercise:
 This proves that request metadata can be checked locally. It does **not** prove that Control Tower is configured, an OU exists, AFT is healthy, an AWS account was created, or a baseline was applied. Those require a separately approved AWS integration exercise, which is outside Meridian's current no-deploy scope.
 
 
+### 18.10.2 Build the account-local baseline — connected Terraform example
+
+The previous section showed individual resources. This worked example connects them into one account-local baseline so you can follow the inputs, resource graph, validation rules and review evidence together.
+
+**What this example owns**
+
+- A deterministic IAM account alias.
+- EBS encryption by default in the Region selected by the AFT-generated provider context.
+- An optional customer-managed default EBS KMS key. When no key ARN is supplied, AWS's default EBS encryption key remains in use.
+- Account-level S3 Block Public Access.
+- A monthly AWS Budget with actual and forecast notifications.
+
+**What it deliberately does not own**
+
+- Organization CloudTrail, Control Tower-managed AWS Config recorder/delivery channel, GuardDuty/Security Hub delegated administration, or organization-wide conformance packs.
+- KMS key creation or key policy design. The key is a separately governed security resource; this baseline only points EBS at an already-approved regional key.
+- Default VPC deletion. That is a separate, dependency-aware cleanup operation and must never be hidden inside routine account vending.
+- IAM Identity Center permission sets, SCPs, or organization-level tag policies.
+
+This separation matters: a member-account customization should not race Control Tower or create a second owner for an organization control.
+
+#### A. Understand the resource graph before reading the code
+
+~~~text
+AFT account customization execution
+              |
+              v
+     AWS provider context
+     (target member account + Region)
+              |
+      +-------+--------+------------------+
+      |                |                  |
+      v                v                  v
+ IAM account alias  EBS encryption   S3 account-level
+                    by default       public access block
+
+              Monthly AWS Budget
+              (account-level cost guardrail)
+~~~
+
+The provider context is the security boundary. AFT assumes the appropriate execution role in the target member account; the same Terraform code is then evaluated against the configured Region. Do not add a hard-coded provider profile or personal access keys to this customization. The exact provider/backend template must come from the pinned AFT release and its generated repository context.
+
+#### B. Target repository layout
+
+~~~text
+aft-global-customizations/
+└── terraform/
+    ├── providers.tf.jinja       # AFT-generated provider context
+    ├── backend.tf.jinja         # AFT-generated remote state context
+    ├── versions.tf              # Terraform and AWS provider constraints
+    ├── variables.tf             # Inputs and input validation
+    ├── account-baseline.tf      # Account-local resources
+    └── outputs.tf               # Non-secret evidence for review
+~~~
+
+The global customization repository is used because these controls apply to every account enrolled in the global baseline. If a control is only for payments or data accounts, put it in the matching account-customization folder instead. Do not copy the same resource into both repositories.
+
+The Jinja files are AFT templates, not ordinary Terraform files. Their exact contents are release-dependent. Keep them from the pinned AFT repository/template and do not replace them with guessed provider or backend configuration.
+
+#### C. Pin the language and provider contract
+
+versions.tf:
+
+~~~hcl
+terraform {
+  required_version = ">= 1.5.0, < 2.0.0"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = ">= 5.0, < 7.0"
+    }
+  }
+}
+~~~
+
+This is a compatibility constraint, not a reproducible provider lock. In the real customization repository, commit .terraform.lock.hcl after resolving and reviewing the provider version supported by the selected AFT release. CI must use the committed lock file with terraform init -lockfile=readonly so a routine run cannot silently upgrade the provider.
+
+The blueprint does not establish a single tested AWS provider patch release. Inventing one would create false precision. Before implementation, the platform team must choose the exact AFT release, Terraform runtime and provider version as one tested compatibility set.
+
+#### D. Define and validate the inputs
+
+variables.tf:
+
+~~~hcl
+variable "account_name" {
+  description = "Short, lowercase Meridian account identifier used in resource names."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-z0-9]+(-[a-z0-9]+)*$", var.account_name))
+    error_message = "account_name must contain lowercase letters or digits separated by single hyphens."
+  }
+}
+
+variable "account_alias" {
+  description = "Globally unique AWS account alias; include the 12-digit account ID."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{2,62}$", var.account_alias))
+    error_message = "account_alias must be 3-63 lowercase letters, digits or hyphens, and start with a letter or digit."
+  }
+}
+
+variable "monthly_budget_usd" {
+  description = "Approved monthly account budget in USD. Sandbox accounts use 300."
+  type        = number
+
+  validation {
+    condition     = var.monthly_budget_usd > 0
+    error_message = "monthly_budget_usd must be greater than zero."
+  }
+}
+
+variable "budget_alert_emails" {
+  description = "Controlled distribution-list addresses for budget notifications."
+  type        = set(string)
+
+  validation {
+    condition     = length(var.budget_alert_emails) > 0
+    error_message = "At least one controlled budget alert distribution list is required."
+  }
+
+  validation {
+    condition = alltrue([
+      for address in var.budget_alert_emails :
+      can(regex("^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:space:]]+$", address))
+    ])
+    error_message = "Every budget alert recipient must look like an email address."
+  }
+}
+
+variable "ebs_default_kms_key_arn" {
+  description = "Optional approved KMS key ARN in this same Region. Null keeps the AWS-managed EBS key."
+  type        = string
+  default     = null
+
+  validation {
+    condition = (
+      var.ebs_default_kms_key_arn == null ||
+      can(regex("^arn:[^:]+:kms:[^:]+:[0-9]{12}:key/.+$", var.ebs_default_kms_key_arn))
+    )
+    error_message = "ebs_default_kms_key_arn must be null or a KMS key ARN."
+  }
+}
+~~~
+
+Read the validations as guardrails on input data:
+
+1. type rejects the wrong kind of value before resource creation.
+2. validation adds a business rule that Terraform's basic type system cannot express.
+3. var.* reads the input supplied by the AFT customization context.
+4. null means the optional customer-managed key is intentionally not configured.
+
+The email expression is a basic typo check, not proof that a mailbox exists or that the distribution list is approved. Ownership and recipient approval remain a human governance check.
+
+#### E. Declare the account-local resources
+
+account-baseline.tf:
+
+~~~hcl
+resource "aws_iam_account_alias" "this" {
+  account_alias = var.account_alias
+}
+
+resource "aws_ebs_encryption_by_default" "this" {
+  enabled = true
+}
+
+resource "aws_ebs_default_kms_key" "customer_managed" {
+  count   = var.ebs_default_kms_key_arn == null ? 0 : 1
+  key_arn = var.ebs_default_kms_key_arn
+}
+
+resource "aws_s3_account_public_access_block" "this" {
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_budgets_budget" "monthly" {
+  name         = "meridian-monthly-\${var.account_name}"
+  budget_type  = "COST"
+  limit_amount = tostring(var.monthly_budget_usd)
+  limit_unit   = "USD"
+  time_unit    = "MONTHLY"
+
+  notification {
+    comparison_operator        = "GREATER_THAN"
+    threshold                  = 80
+    threshold_type             = "PERCENTAGE"
+    notification_type          = "ACTUAL"
+    subscriber_email_addresses = sort(tolist(var.budget_alert_emails))
+  }
+
+  notification {
+    comparison_operator        = "GREATER_THAN"
+    threshold                  = 100
+    threshold_type             = "PERCENTAGE"
+    notification_type          = "FORECASTED"
+    subscriber_email_addresses = sort(tolist(var.budget_alert_emails))
+  }
+}
+~~~
+
+**How Terraform connects these resources to the inputs**
+
+- var.account_alias is the explicit alias. AWS account aliases are globally unique, so the account ID suffix avoids collisions between environments.
+- aws_ebs_encryption_by_default is regional. The same customization must execute in each approved Region to establish the setting in both us-east-1 and us-west-2.
+- count is a Terraform meta-argument. It creates zero instances when the key ARN is null, and one instance when a key ARN is supplied. This is not a runtime if statement.
+- aws_ebs_default_kms_key references a key; it does not create the key. The key must already exist in the same Region, and its key policy must authorize the required EBS use.
+- The S3 resource configures account-level public-access protections. It does not make every bucket policy correct, and it does not replace bucket-level controls or access reviews.
+- aws_budgets_budget creates notifications, not a hard spending cap. Alerts are not an instantaneous kill switch; service usage can continue after a threshold is crossed.
+- tostring makes the numeric budget amount explicit as the string expected by the provider schema.
+- sort(tolist(...)) makes the set of recipients a deterministic list for a stable plan.
+
+#### F. Supply values through a reviewed environment input
+
+A sample non-production input file might look like this:
+
+nonprod.auto.tfvars:
+
+~~~hcl
+account_name       = "dev"
+account_alias      = "meridian-dev-123456789012"
+monthly_budget_usd = 300
+
+budget_alert_emails = [
+  "cloud-finops@example.invalid"
+]
+
+ebs_default_kms_key_arn = null
+~~~
+
+The .invalid domain is reserved for examples. Replace it only with a verified, approved distribution list in the real environment. Do not put personal addresses or secrets in version control.
+
+For the payments account, the account-specific values should be supplied by its approved customization path and change-control record. Do not infer PCI scope from an account name alone; the account request, data classification and security approval must agree.
+
+#### G. Understand the execution order
+
+1. AFT enrolls/provisions the account and invokes the global customization using its generated execution context.
+2. Terraform initializes with the generated backend and provider templates and the committed provider lock file.
+3. Terraform validates the input types and validation rules.
+4. Terraform builds a dependency graph. The alias, EBS setting, S3 public-access block and budget are independent resources in this example; Terraform may create them concurrently.
+5. If a customer-managed EBS key ARN is supplied, the key-reference resource is created in addition to the EBS encryption setting. The key itself must already be provisioned and usable.
+6. The AFT customization run records its result. The platform team reviews the run status and the resulting account configuration evidence.
+
+Do not add artificial depends_on edges between independent resources. Dependencies should express real prerequisites, not merely force a visually sequential apply.
+
+#### H. Validate locally without touching AWS
+
+Run these checks from the customization repository after using the exact templates and provider version selected for the pinned AFT release:
+
+~~~bash
+# 1. Check formatting without changing files.
+terraform fmt -check -recursive
+
+# 2. Initialize provider plugins and backend-independent validation.
+# The exact AFT-generated backend template must be handled as documented
+# for the pinned AFT release; do not replace it with a guessed backend.
+terraform init -backend=false -lockfile=readonly
+
+# 3. Validate the Terraform configuration and provider schemas.
+terraform validate
+
+# 4. Inspect the resolved provider selection.
+terraform providers
+~~~
+
+These commands do not create AWS resources. terraform init may download provider packages, but terraform validate is a local configuration/schema check. It does not prove that the target account role can perform the actions, that a KMS key policy is correct, or that AWS accepts the change.
+
+If the repository contains unrendered Jinja templates, do not point Terraform at them and assume they are valid HCL. Use the rendering mechanism documented for the pinned AFT release, or validate a local fixture with equivalent provider configuration while clearly labelling it as a fixture. Never commit rendered credentials or account-specific secrets.
+
+#### I. Negative tests and expected outcomes
+
+| Test input or condition | Expected result | Why it matters |
+|---|---|---|
+| account_name = "Prod Apps" | Terraform input validation fails | Account identifiers must be deterministic slugs. |
+| Alias contains uppercase letters or underscores | Terraform input validation fails | AWS alias naming contract is enforced before execution. |
+| monthly_budget_usd = 0 | Terraform input validation fails | A zero budget is not an approved account budget. |
+| Empty budget_alert_emails | Terraform input validation fails | A budget with no notification owner is incomplete. |
+| Malformed key ARN | Terraform input validation fails | Prevents an obvious malformed reference. |
+| Valid-looking ARN for a key in another Region | Static validation may pass; AWS/provider operation must fail or be rejected | ARN shape alone cannot establish Region, existence or key policy. |
+| Customer-managed key is omitted | No aws_ebs_default_kms_key instance | AWS-managed EBS key remains the selected default. |
+| Existing account alias is owned by another account | Apply would fail | Alias uniqueness is enforced by AWS, not by the local regex. |
+| Budget notification email is syntactically valid but unapproved | Terraform may accept it; governance review must reject it | Syntax is not authorization. |
+
+Do not use terraform plan as a substitute for these negative input tests if it would require access to an actual account. Where the pinned Terraform version supports terraform test, add module tests for input validation and resource-count behavior in CI; keep AWS integration tests in a separately approved test account.
+
+#### J. Review evidence and completion gate
+
+Before treating this baseline as ready for an AFT customization run, retain:
+
+- The account request ID, account ID, target OU, account owner and approved Regions.
+- The AFT release, Terraform version, AWS provider version and committed lock-file hash.
+- The reviewed input values, with no secrets or personal recipient addresses in the artifact.
+- Successful formatting, initialization and validation logs from the pinned toolchain.
+- A reviewed plan generated only in an approved account context, with the account ID and commit SHA attached.
+- Evidence that EBS encryption is enabled in each approved Region, S3 account-level Block Public Access has all four settings enabled, and the expected budget notifications are configured.
+- Evidence that Control Tower-managed CloudTrail and Config resources were not duplicated or replaced.
+
+**Do not claim completion from terraform validate alone.** It proves that Terraform can parse and validate the configuration against the selected provider schema. It does not prove AWS-side permissions, successful AFT execution, security effectiveness, or production readiness.
+
 ### 18.11 Increment 1 completion gate
 
 Increment 1 is complete only when all evidence exists:
