@@ -6,7 +6,7 @@
 
 | Dimension | Blueprint target |
 |---|---|
-| Business | 10M users, 45 microservices, 14 squads |
+| Business | 10M registered users, 2.5M DAU, ~150k orders/day (450k Black Friday), 45 microservices, 120 engineers across 14 squads; 10-person platform team |
 | Accounts | 12 explicitly named core accounts; PDF headline says about 14; plus 14 squad sandboxes. Two core accounts remain unnamed and require an ADR |
 | Regions | us-east-1 primary; us-west-2 warm standby |
 | Network | IPAM, /16 VPC per account/Region, 3 AZs, TGW segmentation, central inspection |
@@ -1610,7 +1610,7 @@ Retain plan, route diff, attachment IDs, policy diff, approvers, validation outp
 | prod-apps-use1 | prod-apps | us-east-1 | Non-payment production services | ~70 steady nodes, up to ~170 event envelope |
 | prod-apps-usw2 | prod-apps | us-west-2 | Warm standby for non-payment services | ~20 nodes |
 | prod-pay-use1 | prod-payments | us-east-1 | Payment, wallet and refund services | ~12 nodes |
-| prod-pay-use2 | prod-payments | us-west-2 | Payment DR | ~6 nodes |
+| prod-pay-usw2 | prod-payments | us-west-2 | Payment DR | ~6 nodes |
 
 The eight-cluster count and node estimates are planning inputs, not measured capacity. Standardize cluster suffixes in the machine-readable inventory before generating resources. Validate the numbers with workload requests, pod density, load tests and actual instance limits.
 
