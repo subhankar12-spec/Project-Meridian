@@ -7656,6 +7656,181 @@ spec:
 
 The chart also needs a ServiceAccount template, NetworkPolicy, ingress/target-group contract and environment-specific configuration. Do not add database passwords to Helm values or Git. Use Secrets Manager plus the approved External Secrets integration or another reviewed secret-delivery pattern. IAM permissions belong to the service's Pod Identity role, not the node role.
 
+#### Complete the workload identity, network and ingress contract
+
+The earlier Deployment is not yet a complete application release. Kubernetes needs to know which service account the pod runs as, which AWS role that identity maps to, which network conversations are allowed, and how the load balancer sends traffic to the Service.
+
+**Step 1 — create a dedicated Kubernetes ServiceAccount**
+
+File: `charts/orders/templates/serviceaccount.yaml`
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.serviceAccount.name }}
+  namespace: {{ .Release.Namespace }}
+automountServiceAccountToken: false
+```
+
+A ServiceAccount is the Kubernetes identity assigned to the pod. It is not automatically an AWS identity. With EKS Pod Identity, an association outside the chart maps the cluster, namespace and ServiceAccount name to an IAM role. Do not put an IAM access key or secret in this YAML.
+
+**Step 2 — create the IAM role trust relationship**
+
+The IAM role trust policy must trust the EKS Pod Identity service principal and allow only the required session actions. This is a partial policy pattern; add the account's permission boundary, organization conditions and role path according to the identity standard.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowEksPodIdentity",
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "pods.eks.amazonaws.com"
+      },
+      "Action": [
+        "sts:AssumeRole",
+        "sts:TagSession"
+      ]
+    }
+  ]
+}
+```
+
+The role's permissions policy is separate from its trust policy:
+
+- The **trust policy** answers: which identity service may assume this role?
+- The **permissions policy** answers: what may a pod using this role do?
+
+For example, if the service reads one database credential from Secrets Manager, grant `secretsmanager:GetSecretValue` on that one secret ARN and only the required KMS decrypt permission on the key protecting it. If the service uses IAM database authentication, grant `rds-db:connect` only on the exact database user resource ARN. Do not grant broad `secretsmanager:*`, `rds:*` or `kms:*` permissions.
+
+**Step 3 — associate the role with the EKS ServiceAccount**
+
+File: `infra-live/prod-apps/us-east-1/20-eks-addons/pod-identity.tf`
+
+```hcl
+resource "aws_eks_pod_identity_association" "orders" {
+  cluster_name    = var.cluster_name
+  namespace       = "orders"
+  service_account = "orders"
+  role_arn        = aws_iam_role.orders_pod_identity.arn
+}
+```
+
+This is an illustrative association; `aws_iam_role.orders_pod_identity` must be defined with the trust and least-privilege policies above. The EKS Pod Identity Agent add-on must be installed and healthy on the cluster, and the AWS SDK in the container must support the Pod Identity credential provider. The pod does not receive AWS permissions merely because the Terraform association exists: verify the agent, association, trust policy, role permissions and SDK behavior together.
+
+**Step 4 — define a default-deny network policy**
+
+A NetworkPolicy is a pod-level traffic policy. The following pattern denies all ingress and egress by default for pods selected by the policy. Add narrowly scoped allow policies for the actual ingress-controller namespace, DNS resolver and approved database/message endpoints.
+
+File: `charts/orders/templates/networkpolicy-default-deny.yaml`
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: orders-default-deny
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: orders
+  policyTypes:
+    - Ingress
+    - Egress
+```
+
+A second policy must permit only the required flows. For example, DNS egress needs UDP and TCP port 53 to the cluster DNS pods; ingress needs the application port from the approved ingress-controller pods; database and MSK egress need the exact destination ranges and ports approved by the network design. Do not copy a broad `0.0.0.0/0` egress rule as a shortcut.
+
+**Important EKS distinction:** Kubernetes NetworkPolicy objects have no effect unless the cluster's network implementation enforces them. Confirm the selected AWS VPC CNI network-policy feature or approved policy engine, its version and enforcement mode. Also test how policy enforcement interacts with security groups for pods, node security groups, DNS and cross-VPC destinations. A YAML object existing in the API is not proof that packets are blocked.
+
+**Step 5 — expose the Service through the AWS Load Balancer Controller**
+
+The Service remains `ClusterIP`; the Ingress asks the AWS Load Balancer Controller to provision/configure an ALB. The ALB should be internal for this private-origin pattern. The certificate ARN, subnet discovery tags and security-group contract must be supplied by the approved regional-origin stack.
+
+File: `charts/orders/templates/ingress.yaml`
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: orders
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internal
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/backend-protocol: HTTP
+    alb.ingress.kubernetes.io/healthcheck-path: /health/ready
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
+    alb.ingress.kubernetes.io/certificate-arn: REPLACE_WITH_REGIONAL_CERTIFICATE_ARN
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+spec:
+  ingressClassName: alb
+  rules:
+    - host: orders.internal.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: orders
+                port:
+                  number: 8080
+```
+
+This Ingress is an illustrative regional ALB origin, not the complete CloudFront configuration. The regional-origin layer must constrain inbound traffic to the approved CloudFront VPC-origin path (or another explicitly approved caller), and the ALB security group must not become broadly reachable from the VPC. The ALB controller's IAM role, subnet discovery, target health, listener policy, TLS policy, access logs and deletion protection must also be configured and tested. CloudFront VPC origin and the viewer-facing global edge are configured in the global-edge stack, not by this Ingress alone.
+
+**Step 6 — add scheduling and disruption controls**
+
+For a production service, replicas should spread across Availability Zones and nodes. Add topology spread constraints and a termination grace period to the Deployment pod spec:
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 45
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: DoNotSchedule
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: orders
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: orders
+```
+
+These fields belong under `Deployment.spec.template.spec` alongside `serviceAccountName` and `containers`. The cluster must have enough eligible nodes and zones to satisfy the constraints; otherwise pods can remain Pending. Test node-drain behavior and graceful request shutdown before setting a strict disruption budget.
+
+#### Step-by-step chart validation
+
+Run these from the directory containing the Helm chart, using the pinned Helm and Kubernetes versions:
+
+```bash
+helm lint charts/orders
+helm template orders charts/orders \
+  --namespace orders \
+  --set image.repository=123456789012.dkr.ecr.us-east-1.amazonaws.com/orders \
+  --set image.digest=sha256:REPLACE_WITH_A_TEST_DIGEST
+```
+
+Expected result: lint reports no chart errors and template renders Kubernetes YAML. A placeholder digest may render but is not a deployable image. Next, validate the rendered manifests against the target Kubernetes API version and installed CRDs in CI. Then test the chart in a disposable non-production cluster.
+
+Common symptoms:
+
+| Symptom | Likely cause | First checks |
+|---|---|---|
+| Pod is `ImagePullBackOff` | Wrong image URI/digest or ECR pull path/permissions | Image exists in the target Region; node or image-pull identity has ECR pull access |
+| Pod is `Pending` | Insufficient CPU/memory, AZ spread constraint or IP capacity | Pod events, node allocatable capacity, subnet free IPs and topology |
+| Pod is `CrashLoopBackOff` | Process exits, config missing or read-only filesystem incompatibility | Previous container logs, exit code, mounted paths and startup behavior |
+| Pod is Ready but ALB target is unhealthy | Health path/port mismatch or security-group path blocked | Target group health reason, readiness endpoint and ALB-to-pod path |
+| Pod cannot read a secret | Pod Identity agent/association/trust/permissions/SDK issue | Agent pods, association, role trust, CloudTrail denial and SDK credential chain |
+| DNS works but database connection fails | Route, SG, TLS, authentication or NetworkPolicy issue | DNS answer, route tables, SG/NACL, policy counters and database auth logs |
+
+Do not resolve these symptoms by granting cluster-admin, attaching AdministratorAccess to the node role or opening all egress. Diagnose the failed layer and grant only the permission or route the service requires.
+
 #### Database and event access
 
 The production `orders` service should access only its own Aurora orders context and the approved MSK topics. The network path is private; the database security group permits the service's approved source security group on the database port. IAM/database authentication, TLS, connection pooling, schema migration and secret rotation are separate controls.
