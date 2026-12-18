@@ -3475,3 +3475,403 @@ Live acceptance tests required before production:
 - [Amazon S3 replication time control](https://docs.aws.amazon.com/AmazonS3/latest/userguide/replication-time-control.html)
 - [AWS Backup Vault Lock](https://docs.aws.amazon.com/aws-backup/latest/devguide/vault-lock.html)
 - [AWS Lake Formation permissions](https://docs.aws.amazon.com/lake-formation/latest/dg/lf-permissions-reference.html)
+
+
+---
+
+## 23. Observability, reliability operations, FinOps and the run model
+
+This section turns the blueprint's monitoring and operating model into an implementable operating contract for the eight-cluster fleet, 45 services, 14 product squads, 10-person platform team and two-Region production footprint. This is a documentation/configuration reference. No AWS resources, alert routes, dashboards, PagerDuty services or workloads are created by this change.
+
+### 23.1 Operating objectives and ownership
+
+Observability answers whether customers are affected, which service boundary is failing, and whether the platform is consuming its reliability budget. It is not a collection of CPU dashboards.
+
+| Capability | Accountable owner | Responsible operator | Evidence |
+|---|---|---|---|
+| Service SLO, alerts, runbook and dashboard | Product squad | Service on-call | SLO report, alert tests, runbook |
+| EKS, network, Argo CD and shared telemetry | Platform engineering | Platform on-call | Fleet dashboards, upgrade and incident records |
+| Detection engineering and security response | Security | Security on-call | Findings, response timeline, audit evidence |
+| Cost allocation and budgets | Platform + Finance | FinOps owner and squad leads | CUR-backed showback, budget alerts |
+| SEV coordination and customer communications | Incident commander | Named incident roles | Timeline, status updates, post-incident review |
+
+Every service must have a catalogue record containing service name, owning squad, technical owner, tier, repository, production namespaces/clusters, SLO dashboard, service dashboard, alert route, runbook, dependency map, data classification, cost centre and escalation policy. Missing ownership is a launch blocker.
+
+Start with a version-controlled catalog-info.yaml in each service repository and a small service-template workflow. A Backstage deployment is optional; it is not a prerequisite for having a service catalogue.
+
+### 23.2 Signal architecture and regional boundaries
+
+The selected stack follows the blueprint:
+
+- **Metrics:** Amazon Managed Service for Prometheus (AMP), with PromQL recording and alerting rules.
+- **Dashboards:** Amazon Managed Grafana with federated SSO and folder/team permissions.
+- **Logs:** CloudWatch Logs for AWS control-plane/service logs; OpenSearch for searchable application logs; S3 for governed cold retention.
+- **Traces:** OpenTelemetry SDKs and collectors; Tempo on S3-backed storage as the selected trace backend. X-Ray is a valid managed alternative, but do not operate both as duplicate primary backends without a defined reason.
+- **Collection:** OpenTelemetry Collector as a DaemonSet for node-local collection and a horizontally scaled gateway Deployment for processing/export.
+- **Alert delivery:** AMP/Alertmanager or Grafana alerting with a single intentional evaluation path, routed to PagerDuty and Slack.
+- **External checks:** CloudWatch Synthetics from three Regions/locations for customer journeys; CloudWatch RUM for browser performance and JavaScript errors.
+
+The primary Region is us-east-1; us-west-2 is warm standby. Keep regional telemetry ingestion available in each Region so a primary-Region outage does not erase the signals needed to operate DR. Cross-Region dashboards may query both Regions, but application telemetry should not depend on a single central collector or a cross-Region network path.
+
+The PDF's approximately 12 million active-series planning estimate is a capacity hypothesis, not a quota or a reason to emit high-cardinality labels. Measure actual series, sample rate, query load and ingestion cost during load tests.
+
+### 23.3 Collection pipeline and data contracts
+
+~~~text
+Application SDK / Prometheus endpoint / node and AWS telemetry
+                         |
+              OTel Collector DaemonSet
+          (batch, enrich, redact, filter)
+                         |
+            regional OTel gateway tier
+          (HPA, queue, retry, memory limit)
+              /          |           \
+             /           |            \
+          AMP          Tempo       log pipeline
+       metrics         traces      CloudWatch /
+                                    OpenSearch
+                                         |
+                                    S3 lifecycle
+~~~
+
+Collector responsibilities:
+
+1. Attach stable resource attributes: service.name, service.namespace, deployment.environment, service.version, cloud.region, cloud.account.id, k8s.cluster.name, k8s.namespace.name and team.
+2. Add trace context to logs where the application emits it; never use trace IDs, request IDs, user IDs, email addresses, order IDs or session IDs as metric labels.
+3. Apply batch processors and bounded memory limits. Configure exporter queues and retry policies with finite limits so an unavailable backend cannot exhaust node memory.
+4. Redact credentials, payment data, authentication headers, personal data and request bodies before export. Treat telemetry as potentially sensitive data.
+5. Drop known noisy metrics and debug logs at source/collector only after confirming they are not required for security, billing or incident investigation.
+6. Export collector self-telemetry and alert on queue saturation, refused spans, dropped records, exporter failures and memory pressure.
+
+Use DaemonSets for node-local receivers and host/container context. Use gateway Deployments for tail sampling, central redaction, routing and backend export. Gateways require multiple replicas across AZs, a disruption budget, autoscaling and bounded queues. Avoid a single collector Deployment as a fleet-wide single point of failure.
+
+A representative collector processor fragment (illustrative; validate component names and syntax against the pinned Collector distribution):
+
+~~~yaml
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+    spike_limit_mib: 128
+  batch:
+    timeout: 5s
+    send_batch_size: 8192
+  attributes:
+    actions:
+      - key: http.request.header.authorization
+        action: delete
+~~~
+
+Do not assume deleting a few attributes makes all telemetry safe. Establish an allowlist for exported attributes and test redaction using synthetic secrets and personal-data fixtures. Keep secrets out of collector configuration and use workload identity for AWS authentication.
+
+### 23.4 Metrics cardinality and retention controls
+
+Metric cardinality is a production cost and availability concern. Enforce these rules in service templates and code review:
+
+- Allowed dimensions are bounded identifiers such as service, environment, Region, cluster, namespace, route template, status class and dependency name.
+- Route labels must be templates such as /orders/{orderId}, never concrete paths.
+- No unbounded labels: customer, account, user, email, IP, cart, order, trace, request or raw URL.
+- Prefer histogram buckets appropriate to the SLO; do not create a unique histogram per tenant.
+- Export business metrics as aggregate counters/gauges (orders accepted, payment authorization outcomes, queue age), not customer-level event streams.
+- Set per-service metric budgets and alert on sudden series growth.
+
+AMP retention is configured at workspace level. Current AWS documentation states 150 days by default and permits configuration up to 1,095 days; verify the selected retention against compliance and cost requirements before provisioning. Do not hard-code a retention claim into a module without checking the current service setting. See [AMP ingestion and retention](https://docs.aws.amazon.com/prometheus/latest/userguide/AMP-ingest-methods.html).
+
+For each workspace, track active series, samples ingested, ingestion rate, rejected samples, query volume and estimated cost. A sudden series increase should alert before it creates a large bill or query degradation.
+
+### 23.5 Service-level indicators and objectives
+
+Define SLIs from customer-visible behavior and measure them at the edge and service boundary. Example initial objectives below are design targets; service owners must validate them against business requirements and dependency capabilities before adoption.
+
+| Service tier | Availability objective | Latency objective | Error budget |
+|---|---:|---|---|
+| Tier 0 checkout, payments, login | 99.95% monthly | p95 under 300 ms for synchronous API paths; journey-specific | 0.05% |
+| Tier 1 core commerce | 99.9% monthly | p95 under 500 ms for critical API paths | 0.1% |
+| Tier 2 supporting | 99.5% monthly | Defined per user journey | 0.5% |
+| Tier 3 internal/batch | Completion objective | Deadline/age objective | Defined per workload |
+
+Do not apply one latency target to every endpoint. A payment authorization, catalogue search and overnight data export have different user expectations.
+
+Example SLI recording rules (replace illustrative metric names with the service's actual instrumentation contract):
+
+~~~yaml
+groups:
+  - name: checkout-sli
+    interval: 30s
+    rules:
+      - record: service:http_requests:rate5m
+        expr: sum by (service, route) (rate(http_server_requests_total[5m]))
+      - record: service:http_errors:ratio5m
+        expr: |
+          sum by (service, route) (
+            rate(http_server_requests_total{status_class=~"5xx"}[5m])
+          )
+          /
+          clamp_min(
+            sum by (service, route) (rate(http_server_requests_total[5m])),
+            1
+          )
+~~~
+
+Availability should be based on eligible customer requests and agreed exclusions, not pod readiness alone. A pod can be healthy while checkout is unusable because a payment provider or database dependency is failing.
+
+Use multi-window, multi-burn-rate alerting for fast and slow budget consumption. A page means action is needed now; a ticket means investigate during working hours. Alert on symptoms (checkout failure rate, payment authorization latency, login success), then use saturation and dependency alerts to localize the cause.
+
+Example policy intent:
+
+- Fast burn: page the owning squad and platform on-call for Tier 0.
+- Slow burn: create a ticket and notify the service owner.
+- Error budget exhausted: pause routine feature releases for that service; allow reliability fixes and approved emergency changes.
+- Repeated false-positive alert: fix the alert or remove it; do not train responders to ignore pages.
+
+### 23.6 Alert routing and noise management
+
+Every alert rule includes service, squad, tier, severity, runbook_url and a concise summary. Alert routes must map to a real owning rotation. An alert with no owner or runbook is not production-ready.
+
+| Severity | Route | Expected response |
+|---|---|---|
+| Page / SEV1 | Service primary + platform primary; escalate per policy | Immediate acknowledgement |
+| Page / SEV2 | Owning squad primary; platform if shared dependency | Immediate during on-call |
+| Ticket / SEV3 | Squad queue | Business-hours triage |
+| Informational | Dashboard/event stream | No page |
+
+Group alerts by incident fingerprint and dependency to avoid paging every service for one shared outage. Use inhibition so a regional network or cluster outage suppresses derivative pod-level pages. Keep security detections on the security route; do not bury them in application noise.
+
+Blueprint escalation policy: after 5 minutes without acknowledgement, page the secondary; after 15 minutes, escalate to the squad lead; after 30 minutes for Tier 0, escalate to the director. Treat these as policy targets to configure and test in the incident-management system, not as a claim that integrations already exist.
+
+Operational alert tests must verify correct service/team labels, primary and secondary routing, acknowledgement and escalation, deduplication and inhibition, recovery notification, no secret/customer data in notifications, and working runbook/dashboard links.
+
+### 23.7 Dashboards: standard set
+
+Provide a consistent folder structure in Managed Grafana:
+
+1. **Executive service health:** Tier 0 SLOs, active incidents, error-budget burn, customer journey synthetic checks.
+2. **Service golden signals:** request rate, errors, latency percentiles, saturation, dependency latency and deploy annotations.
+3. **EKS fleet:** API server health, node readiness, pending pods, pod restarts, HPA/KEDA state, Karpenter provisioning, CNI/IP pressure, DNS, storage and ingress.
+4. **Data stores:** Aurora connections/replica lag/locks/storage, DynamoDB throttles and consumed capacity, MSK consumer lag/under-replicated partitions, Valkey evictions/memory, OpenSearch cluster health and indexing pressure.
+5. **Delivery:** deployment frequency, lead time, change failure rate, rollback time, Argo sync health and Rollouts analysis outcomes.
+6. **Telemetry health and cost:** collector queues/drops, AMP series and ingestion, log ingestion volume, trace sampling and storage growth.
+7. **FinOps:** account/squad spend, forecast, shared-cost allocation, cost per order and cost per service.
+
+Dashboards should link to the runbook, deployment and relevant traces/log searches. Add deployment annotations from Argo CD/Rollouts so latency and error changes can be correlated with releases. Restrict dashboards containing sensitive operational data through folder permissions and SSO groups.
+
+### 23.8 Logging and trace conventions
+
+Application logs are structured JSON to stdout/stderr. Required fields: timestamp, severity, service, environment, version, Region, trace ID, span ID, event name and a bounded error code. Do not log authorization headers, passwords, payment credentials, full card data, session tokens, full request/response bodies or unnecessary personal data.
+
+Retention follows the blueprint's tiering intent: 14 days hot searchable, one year cold in S3, with longer or shorter retention only where legal, security and business requirements demand it. Configure explicit retention on every CloudWatch log group; never rely on an accidental never-expire default. Apply S3 lifecycle, encryption, access logging and object-lock controls where required by the data class.
+
+Trace sampling must preserve errors and high-latency traces while sampling ordinary high-volume success traffic. Tail sampling belongs in the gateway tier and must be capacity-tested. Sampling policy is not a substitute for keeping audit/security events. Ensure trace propagation across HTTP and messaging boundaries, including Kafka headers and asynchronous outbox events.
+
+### 23.9 Synthetic and real-user monitoring
+
+CloudWatch Synthetics should exercise the customer journey from three independent locations/Regions. The checkout canary uses a dedicated synthetic account, non-production-safe payment method and test catalogue; it must never create real orders or charge real payment instruments. Keep secrets in a managed secret store and rotate them.
+
+Measure at least landing page/catalogue availability, login success, cart update, checkout initiation, payment sandbox authorization and order confirmation visibility.
+
+RUM collects Web Vitals and JavaScript errors with consent/privacy controls appropriate to the application. Do not capture form contents, credentials or personal fields. Correlate frontend sessions to backend traces only through privacy-reviewed pseudonymous identifiers.
+
+### 23.10 Incident response operating model
+
+The operating model is designed for 14 product squads, a 10-person platform team and a four-person security rotation. Each squad owns its services end to end: code, pipeline, dashboard, alerts, runbook, on-call and cost. Platform owns shared infrastructure and golden paths; it does not become the default owner of application defects.
+
+Each squad maintains a primary and secondary one-week rotation. A rotation should normally have at least six trained participants; smaller squads pair with a compatible squad. Platform has a separate primary/secondary rotation for EKS, network, CI and Argo CD. Security maintains its own rotation. New responders shadow a complete rotation before taking the pager alone.
+
+| Severity | Definition | Response and updates |
+|---|---|---|
+| SEV1 | Checkout, payments or login unavailable for a significant user share; confirmed material data/security breach | Incident commander, platform and affected squads; war room; executive notification; update every 15 minutes |
+| SEV2 | Major feature degraded or Tier 0 SLO burning rapidly | Squad + platform as needed; update every 30 minutes |
+| SEV3 | Limited impact with workaround | Squad business-hours response; daily update |
+
+SEV1/SEV2 roles:
+- **Incident commander:** coordinates, sets priorities and makes escalation decisions; does not become the primary debugger.
+- **Operations lead:** coordinates technical mitigation and delegates work.
+- **Communications lead:** status page, customer/support updates and internal cadence.
+- **Scribe:** timeline, decisions, evidence and action items.
+
+Principles: declare early and downgrade later; mitigate customer impact before root-cause analysis; communicate on schedule even when there is no material update; preserve evidence; never make destructive changes without the incident commander/operations lead understanding the risk.
+
+### 23.11 Incident runbook skeleton
+
+~~~markdown
+# <Service> - <symptom>
+
+## Impact
+- Customer journey affected:
+- Tier and SLO:
+- Known blast radius:
+
+## First five minutes
+1. Acknowledge page and declare severity.
+2. Open incident channel and assign commander/operations/scribe.
+3. Check service SLO, synthetic checks and latest deployment.
+4. Check dependency health and regional status.
+5. Mitigate using the approved rollback, feature-flag or failover path.
+
+## Diagnostics
+- Service dashboard:
+- Logs query:
+- Trace search:
+- Argo CD application:
+- Dependency dashboards:
+
+## Safe mitigations
+- Roll back to known-good immutable digest.
+- Disable the affected feature flag if approved.
+- Shift traffic only through the documented routing procedure.
+- Do not manually edit GitOps-owned resources.
+
+## Recovery
+- Verify customer journey from synthetic checks.
+- Confirm error rate and latency return to SLO.
+- Confirm queues drain and data consistency checks pass.
+- Communicate resolution and monitor for recurrence.
+
+## Follow-up
+- Timeline and evidence:
+- Root cause and contributing factors:
+- Corrective actions, owners and due dates:
+~~~
+
+The runbook must state which actions are safe, which require approval, and which are prohibited. Database failover, payment replay, irreversible data repair and security containment require service-specific instructions and explicit authorization boundaries.
+
+### 23.12 Change management and release safety
+
+Routine production releases run on weekdays from 09:00 to 15:00 Eastern, with no Friday afternoon releases and a freeze during peak events. Tier 0 emergency hotfixes use a documented emergency change path with incident/change record, named approver and post-change review.
+
+Never deploy both Regions simultaneously. Deploy to the primary Region, observe the bake window and SLOs, then promote to us-west-2. Canary analysis must stop promotion automatically when error, latency or saturation thresholds fail. A rollback restores a known-good image digest and compatible configuration; database schema changes must use expand/contract migration patterns so rollback does not require an unsafe reverse migration.
+
+Argo CD owns desired state. A manual kubectl edit is not the normal hotfix mechanism and will be reconciled away. Emergency changes must be represented in Git immediately through the approved break-glass process and audited.
+
+### 23.13 FinOps allocation and showback
+
+Mandatory resource tags: env, service, squad, tier, data-class, cost-center. Enforce tags in Terraform policy checks and account guardrails where supported. EKS shared-node costs use split cost allocation data so costs can be attributed by pod CPU and memory requests.
+
+Use the data-lake account as the central cost-analysis location:
+- AWS Cost and Usage Report (CUR) 2.0 export;
+- Athena tables over the export;
+- Grafana squad dashboards;
+- Cost Explorer for investigation and trend checks;
+- AWS Budgets and Cost Anomaly Detection for guardrails;
+- Infracost in Terraform pull requests for estimated monthly deltas.
+
+Showback is the default: each squad sees monthly cost and discusses it in its squad review. Chargeback is a separate organizational decision, not a technical prerequisite. Allocate shared platform costs (network, observability and standby Region) using a documented usage share and display the method transparently.
+
+Blueprint guardrails to encode:
+- AWS Budgets per account and squad at 80% and 100% of forecast, notifying Slack and squad lead.
+- Cost Anomaly Detection with the blueprint's USD 500/day minimum-impact starting point; tune it after observing actual baseline noise.
+- Infracost on every Terraform pull request.
+- Monthly cost increase above USD 2,000 requires platform approval; above USD 10,000 requires tech-lead approval.
+- Sandbox monthly cap of USD 300 with a tested budget action/deny-policy mechanism. Budget actions are not instantaneous hard spending limits; document detection/enforcement latency, exclusions and break-glass access.
+- Quarterly engineering leadership review: top cost movers, savings delivered, commitment coverage and year-end forecast.
+
+Do not cut Tier 0 capacity, backup retention or DR safety margins to meet an arbitrary savings target.
+
+### 23.14 Cost optimisation controls
+
+Prioritise:
+1. VPA recommendation mode and monthly per-squad request/right-sizing review.
+2. Karpenter consolidation within disruption budgets and service availability constraints.
+3. Topology-aware routing and VPC endpoints where they reduce unnecessary cross-AZ/NAT transfer.
+4. Schedule non-production capacity down outside working hours only when no integration, test or support workload depends on it.
+5. Drop telemetry noise at source while preserving incident and audit signals.
+6. gp3 defaults, unattached-volume cleanup and snapshot lifecycle.
+7. Move infrequently queried logs/data to S3/Athena rather than retaining everything in hot OpenSearch.
+8. Revalidate warm-standby capacity annually against measured recovery objectives.
+
+The blueprint's Black Friday estimate is approximately 2.3x EKS nodes for five days, a larger Aurora writer for one week and USD 25k–35k incremental event cost. Treat this as a planning estimate to validate with load tests and current AWS pricing, not a guaranteed quote. Pre-approved event spend prevents responders from hesitating to add required capacity.
+
+### 23.15 Capacity and peak-event readiness
+
+For the 10M-user / 45-service platform, readiness is a measured exercise:
+- establish baseline and peak request rates per critical journey;
+- run load tests with realistic cache hit rates, database connection pools, Kafka partition counts and downstream provider limits;
+- validate pod, node, IP address, NAT, load balancer, database and queue headroom;
+- validate autoscaling reaction time, not just final capacity;
+- rehearse event pre-scaling and post-event scale-down;
+- verify rate limits, circuit breakers, queue backpressure and graceful degradation;
+- agree the event budget and approval path before the event.
+
+Capacity dashboards show current, requested, allocatable and forecast capacity. A cluster that has enough CPU but has exhausted subnet IPs, file descriptors, database connections or Kafka partitions is not capacity-ready.
+
+### 23.16 DORA and operational health measures
+
+Report trends, not individual engineer rankings:
+
+- Deployment frequency by service and tier.
+- Lead time from approved change to production.
+- Change failure rate, including rollback and hotfix events.
+- Time to restore service after customer impact.
+- SLO attainment and error-budget consumption.
+- Page volume per on-call shift, percentage outside working hours and repeat-page rate.
+- Alert actionability and false-positive rate.
+- Runbook coverage and restore/DR drill completion.
+- Cost per order, cost per service and cost per squad.
+
+The blueprint's on-call health targets are fewer than two pages per shift and under 25% of pages outside working hours. Treat them as signals to improve automation, alert quality and service reliability—not as targets that discourage legitimate paging.
+
+### 23.17 Operational calendar
+
+| Cadence | Required activity |
+|---|---|
+| Daily | Review active incidents, Tier 0 SLO burn, failed deployments and high-severity security findings |
+| Weekly | Review out-of-hours pages, repeat incidents, noisy alerts, open reliability actions and service ownership gaps |
+| Monthly | Squad showback, rightsizing, AMP/log/trace ingestion review, budget forecast and commitment utilisation |
+| Quarterly | Leadership cost review, restore/DR exercise, access review, alert-route test and service catalogue audit |
+| Before peak event | Capacity/load rehearsal, dependency/provider confirmation, change freeze, event budget approval and rollback/failover rehearsal |
+| After peak event | Scale down safely, reconcile spend, review SLOs and record lessons learned |
+
+### 23.18 Acceptance gates
+
+A service is not accepted into production until:
+- [ ] It has a named owning squad, primary/secondary rotation and escalation route.
+- [ ] Its catalogue record links repository, tier, SLO, dashboards, runbook and cost centre.
+- [ ] It emits structured logs, request metrics and distributed traces with privacy-safe attributes.
+- [ ] Its SLO and multi-window burn alerts are reviewed and tested.
+- [ ] Its alerts route to the correct rotation and pass acknowledgement/escalation tests.
+- [ ] Its dashboard shows golden signals, dependency health and deploy annotations.
+- [ ] Its runbook has safe mitigations and an approved rollback path.
+- [ ] Synthetic customer journeys and RUM privacy controls are validated.
+- [ ] Telemetry retention, redaction, cardinality and cost budgets are configured.
+- [ ] Its cost tags and showback attribution are present.
+- [ ] It has participated in an incident exercise and a recovery test appropriate to its tier.
+
+Platform acceptance additionally requires:
+- [ ] All clusters and Regions have independent telemetry collection paths.
+- [ ] Collector gateways are multi-AZ, autoscaled and protected by resource limits/PDBs.
+- [ ] AMP/Grafana access is SSO-backed and least-privilege.
+- [ ] Alert routing, inhibition, deduplication and recovery notifications are tested.
+- [ ] Cost anomaly and budget notifications reach accountable owners.
+- [ ] A loss of the primary Region does not remove the telemetry needed to operate the standby Region.
+
+### 23.19 Validation plan (no deployment)
+
+Static validation:
+- YAML-parse all collector, alert and dashboard provisioning examples.
+- Lint PromQL rules and evaluate them against synthetic fixture metrics.
+- Validate every alert has the required labels, runbook and route.
+- Scan example telemetry fixtures for seeded secrets and personal data.
+- Check all service catalogue records have mandatory ownership and links.
+- Validate Terraform/module schemas for AMP, Grafana, log groups, budget, CUR and anomaly resources against the pinned AWS provider.
+- Run policy checks for mandatory tags, log retention and encryption.
+
+Integration validation in a dedicated non-production account (future work, not performed here):
+- Send synthetic metrics, logs and traces through the full regional pipeline.
+- Simulate backend unavailability and verify bounded queues, retries and no collector memory runaway.
+- Trigger test alerts and verify PagerDuty/Slack routing and escalation.
+- Run a synthetic checkout journey without real customer/payment data.
+- Generate a metric-cardinality spike and confirm alerting and cost visibility.
+- Exercise dashboard access controls and cross-account data-source permissions.
+- Rehearse primary-Region telemetry loss and confirm standby-region visibility.
+
+### 23.20 References
+
+- [AMP ingestion methods and retention](https://docs.aws.amazon.com/prometheus/latest/userguide/AMP-ingest-methods.html)
+- [AMP managed collectors for EKS](https://docs.aws.amazon.com/prometheus/latest/userguide/AMP-collector.html)
+- [AMP customer-managed collectors](https://docs.aws.amazon.com/prometheus/latest/userguide/self-managed-collectors.html)
+- [ADOT metrics ingestion to AMP](https://docs.aws.amazon.com/prometheus/latest/userguide/AMP-onboard-ingest-metrics-OpenTelemetry.html)
+- [Amazon Managed Grafana EKS monitoring solution](https://docs.aws.amazon.com/grafana/latest/userguide/solution-eks.html)
+- [AMP cost optimisation](https://docs.aws.amazon.com/prometheus/latest/userguide/AMP-costs.html)
+- [AMP pricing](https://aws.amazon.com/prometheus/pricing/)
+
+**Status:** operating model, telemetry architecture, SLO patterns, alerting, incident response, FinOps, capacity and acceptance gates documented. Configuration fragments and policy thresholds are implementation patterns; they have not been applied, load-tested or integration-tested. PagerDuty/Slack integrations, actual dashboards, SLO baselines and service-level ownership data remain to be supplied and validated by the organization.
