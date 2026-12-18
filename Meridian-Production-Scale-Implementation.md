@@ -2,6 +2,39 @@
 
 > No-deploy implementation reference for the complete Production AWS Platform Blueprint. This is not a Kind demo or a single-service lab. It preserves the 10M-user scale, multi-account organization, two Regions, isolated payments boundary, EKS fleet, data platform, delivery hubs, observability and warm-standby DR. Configuration examples use placeholders. No AWS resources are created.
 
+## Guide navigation
+
+This guide has two complementary layers:
+
+- **Sections 1–17 — understand the target:** architecture, ownership, design decisions, concepts and the first technical review. Read these to understand *what* Meridian is and *why* it is designed this way.
+- **Sections 18–25 — build the platform in a controlled sequence:** concrete implementation increments, configuration patterns, tests, operational controls and technical corrections. These sections are the working reference; they do not authorize AWS deployment.
+- **Section 26 — follow one service end to end:** a worked `orders` service example connecting source code, container build, ECR, GitOps, EKS, traffic, data, telemetry and rollback.
+
+### Start here
+
+| If you want to… | Start with |
+|---|---|
+| Understand the whole platform | Sections 1–4, then 7–13 |
+| Learn Terraform without losing the big picture | Sections 6.1–6.4, then 18–19 |
+| Understand how the EKS clusters fit together | Sections 7, 20 and 21 |
+| Follow a real service delivery path | Section 26, then Sections 20–23 |
+| Understand operations and failure handling | Sections 12, 14–16 and 23–25 |
+
+### Key implementation sections
+
+- [Sequential implementation path](#how-to-follow-this-guide--sequential-implementation-path)
+- [Terraform state and repository](#6-terraform-state-and-repository)
+- [Implementation increments](#18-implementation-increment-1--organizations-control-tower-aft-and-account-baseline)
+- [Network foundation](#19-network-foundation--ipam-vpcs-transit-gateway-and-inspection)
+- [EKS foundation](#20-eks-foundation--cluster-fleet-identity-compute-and-operations)
+- [Application delivery](#21-application-delivery--ci-artifact-trust-gitops-and-progressive-release)
+- [Operations and observability](#23-observability-reliability-operations-finops-and-the-run-model)
+- [End-to-end orders service walkthrough](#26-end-to-end-orders-service--from-source-commit-to-observed-production)
+
+> **How to read code:** every example is labelled as a complete illustrative file, a partial pattern, or a decision template. A complete illustrative file is internally coherent for teaching, but still requires version/schema validation and environment-specific values before use. Never infer that a code block has been executed just because it appears complete.
+
+---
+
 ## 1. Scale contract
 
 | Dimension | Blueprint target |
@@ -324,6 +357,412 @@ remote_state {
   }
 }
 ~~~
+
+### 6.1 Understand Terraform state before building the backend
+
+Terraform configuration describes the infrastructure you want. Terraform **state** records the relationship between that configuration and the real AWS objects Terraform manages.
+
+For example, a VPC resource in HCL is a desired declaration. After a successful apply, Terraform records the VPC ID in state so that a later plan can compare the declaration with the object it manages. State is therefore operationally sensitive: it can contain resource identifiers and, depending on providers and resources, secret values.
+
+The remote backend solves four problems:
+
+1. **Shared access:** engineers and CI use the same authoritative state rather than separate laptop copies.
+2. **Concurrency control:** a lock prevents two applies from changing the same state at the same time.
+3. **Recovery:** S3 object versioning allows recovery from an accidental state overwrite or deletion.
+4. **Protection:** KMS encryption, restrictive bucket policy and separate IAM roles reduce exposure.
+
+State is not a backup of the whole AWS environment. It is Terraform's record of managed resources. Back up the state bucket, protect the configuration repository, and document how to recover both.
+
+### 6.2 Bootstrap the state platform first
+
+A backend cannot create itself on its first use. Terraform needs the S3 bucket and KMS key to exist before it can store state remotely. This is called a **bootstrap dependency**.
+
+For Meridian, place the state platform in a dedicated state-management account (the final account name/ownership is an architecture decision because the source blueprint does not explicitly name a separate Terraform state account). Do not quietly assume that `shared-services` or `meridian-management` is approved for this purpose. Record the selected account, administrators, recovery owners and billing owner in an ADR before provisioning.
+
+The bootstrap is a small, separately protected stack:
+
+1. A designated bootstrap operator authenticates through IAM Identity Center and assumes a short-lived bootstrap role.
+2. The operator creates the KMS key and S3 bucket using a reviewed bootstrap configuration or an approved one-time process.
+3. The bucket has versioning, encryption, public-access blocks, TLS-only access and restricted bucket/key policies.
+4. The bootstrap state is stored separately and protected; do not put the state-platform state in the bucket it is creating.
+5. A state-administrator role can administer the backend. Workload execution roles can access only their assigned state prefixes and the required KMS key operations.
+6. A test role proves that it can read/write/lock only its own state and cannot read another account's state.
+
+**Important:** this is a design and code example, not an instruction to create an AWS bucket in this no-deploy repository. The account choice, key policy, role ARNs, organization conditions and retention must be reviewed before use.
+
+#### Bootstrap dependency diagram
+
+```mermaid
+flowchart TD
+  A[Approved state-account decision] --> B[Bootstrap identity and role]
+  B --> C[KMS key and key policy]
+  B --> D[S3 bucket and bucket policy]
+  C --> E[Backend access test]
+  D --> E
+  E --> F[Workload Terraform backend]
+  F --> G[00-baseline state]
+  G --> H[10-network state]
+  H --> I[20-EKS and later states]
+```
+
+#### Example bootstrap resources
+
+**File: `bootstrap/state-platform/main.tf` — complete illustrative resource pattern.** This omits organization-specific role principals and policy conditions; those must be supplied from the approved account/identity design.
+
+```hcl
+terraform {
+  required_version = ">= 1.11.0, < 2.0.0"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      # Pin the exact tested provider in the committed lock file.
+      version = ">= 6.59, < 7.0"
+    }
+  }
+}
+
+provider "aws" {
+  region = var.state_region
+}
+
+resource "aws_kms_key" "terraform_state" {
+  description             = "Encrypt Meridian Terraform state"
+  enable_key_rotation     = true
+  deletion_window_in_days = 30
+
+  # The key policy must name the approved state administrators and
+  # workload execution roles. Never use an unrestricted principal.
+  policy = data.aws_iam_policy_document.state_key.json
+
+  tags = var.tags
+}
+
+resource "aws_kms_alias" "terraform_state" {
+  name          = "alias/meridian-terraform-state"
+  target_key_id = aws_kms_key.terraform_state.key_id
+}
+
+resource "aws_s3_bucket" "terraform_state" {
+  bucket = var.state_bucket_name
+
+  # Retain the bucket during ordinary Terraform destroy operations.
+  lifecycle {
+    prevent_destroy = true
+  }
+
+  tags = var.tags
+}
+
+resource "aws_s3_bucket_versioning" "terraform_state" {
+  bucket = aws_s3_bucket.terraform_state.id
+
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "terraform_state" {
+  bucket = aws_s3_bucket.terraform_state.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm     = "aws:kms"
+      kms_master_key_id = aws_kms_key.terraform_state.arn
+    }
+    bucket_key_enabled = true
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "terraform_state" {
+  bucket                  = aws_s3_bucket.terraform_state.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_ownership_controls" "terraform_state" {
+  bucket = aws_s3_bucket.terraform_state.id
+
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+
+data "aws_iam_policy_document" "state_bucket" {
+  statement {
+    sid     = "DenyInsecureTransport"
+    effect  = "Deny"
+    actions = ["s3:*"]
+    resources = [
+      aws_s3_bucket.terraform_state.arn,
+      "${aws_s3_bucket.terraform_state.arn}/*"
+    ]
+
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+
+  # Add separate Allow statements for exact state execution roles,
+  # constrained to the approved state prefixes. Do not grant "*".
+}
+
+resource "aws_s3_bucket_policy" "terraform_state" {
+  bucket = aws_s3_bucket.terraform_state.id
+  policy = data.aws_iam_policy_document.state_bucket.json
+}
+```
+
+The example intentionally leaves the key policy document and state-role allow statements as inputs to the approved identity design rather than inventing account IDs or granting broad access. A bucket with only the deny-insecure-transport statement is not yet usable by Terraform; the allow statements are a required implementation task.
+
+#### Bootstrap variables
+
+**File: `bootstrap/state-platform/variables.tf`**
+
+```hcl
+variable "state_region" {
+  description = "Region that owns the state bucket."
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "state_bucket_name" {
+  description = "Globally unique, approved state bucket name."
+  type        = string
+}
+
+variable "tags" {
+  description = "Mandatory ownership and cost-allocation tags."
+  type        = map(string)
+}
+```
+
+Do not put AWS account IDs, credentials or secret values in this file. Use approved non-secret configuration and short-lived role assumption.
+
+### 6.3 Configure a workload stack to use remote state
+
+Once the backend exists and access tests pass, a workload stack can use it. Each account, Region and layer receives a unique key. That separation limits the blast radius: an EKS state operation must not lock or overwrite the network state.
+
+**File: `infra-live/prod-apps/us-east-1/20-eks/terragrunt.hcl` — complete illustrative backend block.**
+
+```hcl
+remote_state {
+  backend = "s3"
+
+  config = {
+    bucket       = "APPROVED_STATE_BUCKET"
+    key          = "prod-apps/us-east-1/20-eks/terraform.tfstate"
+    region       = "us-east-1"
+    encrypt      = true
+    kms_key_id   = "APPROVED_STATE_KMS_KEY_ARN"
+    use_lockfile = true
+  }
+}
+```
+
+The root Terragrunt configuration should generate the Terraform backend consistently. Do not define one bucket/key in a root file and a different one in a child stack. Before using this pattern, validate the pinned Terragrunt version's supported remote-state attributes and generated backend behavior.
+
+#### What happens during a plan
+
+1. Terraform reads the backend configuration.
+2. It obtains temporary AWS credentials through the approved role chain.
+3. It reads the state object from the exact S3 key.
+4. It acquires the S3 lock file when an operation requires a lock.
+5. It refreshes managed-resource information and calculates a proposed change.
+6. A plan is reviewed and saved as a protected artifact; it is not automatically applied.
+7. An approved apply job reacquires the lock, verifies the intended state/workspace and executes the change.
+8. Terraform writes the updated state and releases the lock.
+
+A plan can contain sensitive values. Store it as a restricted CI artifact with a short retention period; never publish it in a public PR comment or commit it to Git.
+
+#### Backend access and locking tests
+
+| Test | How to test in a controlled environment | Expected result |
+|---|---|---|
+| Authorized read | Assume the exact stack execution role and read its state key | Access succeeds |
+| Unauthorized prefix | Attempt to read another account or layer's key | Access denied |
+| KMS boundary | Attempt decrypt with an unapproved role | Access denied |
+| Lock contention | Start two test operations against the same disposable state | One obtains the lock; the other waits or fails safely |
+| Version recovery | In a disposable stack, write a known test state version and restore a prior version | State is recoverable and Terraform can read it |
+| Bucket deletion guard | Review plan for bucket deletion | Plan is blocked by lifecycle/policy and requires an explicit recovery procedure |
+
+Do not test state recovery by editing a production state object. Use a disposable test key and record the exact state version ID, operator, time and recovery result.
+
+#### Safe local/static commands
+
+These commands are for a checked-out implementation with the approved Terraform/Terragrunt versions. The first group does not contact AWS:
+
+```bash
+terraform fmt -check -recursive
+terraform init -backend=false
+terraform validate
+terragrunt hclfmt --check
+```
+
+Expected results: formatting reports no changes; Terraform initializes providers/modules without configuring the remote backend; validation reports `Success! The configuration is valid.`; Terragrunt reports no formatting changes. Exact output varies by version. Do not run `terraform plan` with a live backend or `apply` in this project exercise.
+
+### 6.4 Separate regional infrastructure from global edge resources
+
+The existing regional tree is useful for VPC, EKS, regional ALBs, regional ACM certificates and regional data stores. It is not a good ownership model for global CloudFront resources. CloudFront distributions are global, while CloudFront-scope WAF and viewer certificates have specific `us-east-1` provider requirements.
+
+Use two layers with explicit interfaces:
+
+- **Regional origin layer:** internal ALB, listener, target groups, ingress/controller configuration, origin security group, regional ACM certificate, access logs and health checks. It is deployed and owned in the workload account/Region.
+- **Global edge layer:** CloudFront distribution, CloudFront-scope WAF, viewer certificate in `us-east-1`, global cache/origin policies, DNS aliases and global edge logging configuration. Give it a dedicated state and owner.
+- **Payments:** keep the payments origin and its security boundary in the payments account. A shared/global edge design must not silently move payment traffic through an apps-account ALB. Cross-account origin access requires a reviewed architecture/security decision.
+
+Recommended repository adjustment:
+
+```text
+infra-live/
+  prod-apps/
+    us-east-1/
+      10-network/
+      20-eks/
+      30-eks-addons/
+      50-regional-origin/
+    us-west-2/
+      10-network/
+      20-eks/
+      30-eks-addons/
+      50-regional-origin/
+  global-edge/
+    us-east-1/
+      00-cloudfront-waf/
+      10-distributions/
+      20-dns-routing/
+  prod-payments/
+    us-east-1/
+      50-regional-origin/
+    us-west-2/
+      50-regional-origin/
+  payments-edge/
+    us-east-1/
+      00-cloudfront-waf/
+      10-distributions/
+      20-dns-routing/
+```
+
+This is a recommended logical layout, not a decision that all global resources must be in one account. The account owner, DNS hosted-zone owner, WAF owner, CloudFront distribution owner, payments routing and cross-account permissions must be decided together. Each state should consume reviewed outputs (for example, ALB DNS name/ARN and certificate ARN) rather than reading another stack's state with broad permissions.
+
+### 6.5 Management-cluster network integration
+
+The two production Argo CD management clusters (`mgmt-nonprod` and `mgmt-prod`) need a real, explicit network path to the private Kubernetes API endpoints of the clusters they manage. Saying "Argo CD manages the spokes" is not enough: Argo must resolve each private endpoint, route to it and be authorized by the target EKS cluster.
+
+**Target ownership model**
+
+| Source | Destination | Permitted purpose | Must not be permitted |
+|---|---|---|---|
+| mgmt-nonprod VPC | dev, staging and perf private EKS APIs | Argo CD reconciliation and approved health checks | Any prod or payments API |
+| mgmt-prod VPC | prod-apps-use1 and prod-apps-usw2 private EKS APIs | Production apps GitOps | Nonprod or payments API |
+| mgmt-prod VPC | prod-pay-use1 and prod-pay-usw2 private EKS APIs | Payments GitOps only if explicitly approved by payments security owner | General shared-services access to payment data plane |
+| Human admin path | Approved cluster APIs | JIT administrative access through VPN/Direct Connect and approved identity | Public API endpoint as a convenience |
+
+The management VPCs should receive non-overlapping CIDRs from the same IPAM governance process as workload VPCs. Each VPC uses the approved three-AZ subnet plan. Attachments connect to the network-hub TGW; the management source route table and destination TGW route table must both contain the intended path. TGW route propagation alone does not prove that the VPC subnet route table has a route.
+
+**Connectivity checklist**
+
+1. Allocate the management VPC CIDR through IPAM and reserve subnet ranges for the EKS control-plane ENIs and worker nodes.
+2. Create private subnets and the VPC/TGW attachment in the approved account and Region.
+3. Associate the attachment with the correct TGW route table; do not use a shared route table that can reach unrelated environments.
+4. Add only the destination CIDRs needed for the intended cluster APIs. Keep payments in a separate route domain and add explicit inspection policy where required by the network ADR.
+5. Add return routes. Confirm that both forward and return traffic use the intended inspection path; avoid asymmetric routing through stateful firewalls.
+6. Configure VPC DNS support/hostnames and the required Route 53 Resolver forwarding/association so the private EKS endpoint hostname resolves from the management cluster VPC.
+7. Restrict management-cluster egress and destination security-group ingress to the approved source CIDRs/security groups and required Kubernetes API port. Do not open the API to all RFC1918 ranges.
+8. Register the management role in the target cluster using EKS access entries and least-privilege Kubernetes RBAC. Network reachability is not authorization.
+9. Test positive access to each intended spoke and negative access to every forbidden environment.
+10. Record route-table IDs, security-group rules, resolver associations, EKS access-entry principals and test evidence in the cluster inventory.
+
+**Mental model:** four independent gates must all pass: DNS resolution, IP routing, security-group/firewall permission, and EKS/IAM authorization. A failure at any gate prevents Argo CD from managing that cluster.
+
+**Example route intent (illustrative only)**
+
+```text
+mgmt-nonprod VPC route table
+  dev VPC CIDR       -> TGW
+  staging VPC CIDR   -> TGW
+  perf VPC CIDR      -> TGW
+  default route      -> approved egress path (not workload VPCs)
+
+network-hub TGW route table for nonprod management
+  dev attachment     -> dev VPC
+  staging attachment -> staging VPC
+  perf attachment    -> perf VPC
+  no prod/payments propagation
+
+mgmt-prod VPC route table
+  prod-apps-use1 CIDR -> TGW
+  prod-apps-usw2 CIDR -> TGW
+  payment API routes  -> separate approved payment route table only
+
+network-hub TGW route table for prod management
+  prod-apps attachments -> prod-apps VPCs
+  payment attachments   -> only if payments ADR approves
+  no dev/staging/perf propagation
+```
+
+This is route intent, not literal Terraform route resources. Use the machine-readable TGW policy and route-table model in the network section as the source of truth. Do not create broad summary routes such as `10.0.0.0/8 -> TGW`.
+
+**Validation contract**
+
+| Test | Expected result |
+|---|---|
+| CIDR overlap check | No management/workload/inspection VPC overlap |
+| DNS from mgmt-nonprod | Private endpoint names resolve for dev/staging/perf only |
+| DNS from mgmt-prod | Private endpoint names resolve for approved prod spokes only |
+| TCP/API reachability | Required endpoint port reachable for intended spokes |
+| Forbidden route | Nonprod cannot route to prod; payments isolation remains intact |
+| Security group | Only approved management source can reach API endpoint |
+| EKS access entry | Argo role can perform only required Kubernetes actions |
+| Negative identity test | Unregistered role is denied even from a reachable network |
+| Failure test | Removing a required route or resolver association causes a clear unhealthy cluster connection, not an unnoticed partial sync |
+
+Use Reachability Analyzer, route-table inspection, Resolver query logging and controlled connection tests in a non-production account when deployment is eventually approved. Static route-manifest tests do not prove packet flow.
+
+### 6.6 File-to-code implementation map
+
+The guide contains many code examples. Before copying one, identify its intended destination and how complete it is. Use this convention:
+
+| Label | Meaning | What you must do before use |
+|---|---|---|
+| **Complete illustrative file** | A whole teaching file with the key structure present | Add environment values, pin dependencies and run format/schema/tests |
+| **Partial pattern** | Only the important resource, function or policy is shown | Add omitted providers, variables, permissions, dependencies and tests |
+| **Decision template** | Shows choices or route/ownership intent, not deployable resources | Obtain an ADR and translate the decision into reviewed code |
+| **Command example** | Shows a command and its expected purpose | Confirm tool version, account context and whether it is read-only |
+| **Unvalidated** | Not executed against the declared toolchain/schema | Keep it out of production until the named validation succeeds |
+
+Use the following repository map as the default destination convention. If a later section names a different path, follow the later section and update this map in the same PR.
+
+| Artifact/code area | Suggested file path | Dependencies | Validation |
+|---|---|---|---|
+| Account manifest | `architecture/accounts.yaml` | Approved account/OU ADR | YAML parse, uniqueness and required-field tests |
+| AFT requests | `aft-account-request/` | Control Tower/AFT baseline | AFT-specific validation and disposable account-request test |
+| State bootstrap | `bootstrap/state-platform/*.tf` | State-account ADR, KMS/IAM design | fmt, validate, IAM policy tests; isolated backend test later |
+| Terragrunt live stacks | `infra-live/<account>/<region>/<layer>/terragrunt.hcl` | Backend and role access | hclfmt, dependency mock tests, plan review in approved environment |
+| Reusable Terraform | `infra-modules/<component>/` | Provider/module lock | fmt, validate, TFLint, Checkov/Trivy, unit/policy tests |
+| Network route policy | `architecture/network/tgw-policy.json` | IPAM and route ADR | JSON parse, CIDR overlap and positive/negative route tests |
+| EKS cluster inventory | `architecture/eks/clusters.yaml` | Account, Region and capacity approvals | Schema and nine-cluster invariant tests |
+| EKS add-ons and node pools | `infra-modules/eks-addons/` | EKS version and IAM contracts | Terraform validation and CRD/schema checks |
+| Container source | `services/orders/` | Service API/data contract | Unit tests, lint, dependency scan |
+| Container image | `services/orders/Dockerfile` | Pinned base image | Docker build, image scan and SBOM |
+| Helm chart | `charts/orders/` | Kubernetes/Helm version pins | helm lint and helm template |
+| GitOps desired state | `platform-gitops/apps/orders/` | ECR digest, cluster registration | YAML parse, Argo diff/sync test |
+| CI workflow | `services/orders/.github/workflows/ci.yaml` | OIDC/ECR roles and pinned actions | actionlint, workflow policy and CI test |
+| Observability | `platform-gitops/observability/orders/` | AMP/OTel/Prometheus labels | PromQL tests, dashboard JSON validation and alert tests |
+| Tests and policy | `tests/{terraform,policy,architecture,application}/` | All preceding contracts | CI; retain output and commit SHA |
+
+The table is a suggested implementation layout, not a claim that these directories currently exist in the documentation repository. The current repository is a documentation wiki; do not tell a beginner to run a command in a directory that has not actually been created.
+
+---
 
 ## 7. EKS fleet
 
@@ -770,7 +1209,7 @@ Pin providers, modules, Helm charts, base-image digests and GitHub Actions full 
 - [Terraform AWS Aurora module 9.13.0](https://registry.terraform.io/modules/terraform-aws-modules/rds-aurora/aws/9.13.0)
 - [HashiCorp S3 backend](https://developer.hashicorp.com/terraform/language/backend/s3) and [AWS backend guidance](https://docs.aws.amazon.com/prescriptive-guidance/latest/terraform-aws-provider-best-practices/backend.html)
 
-**Status:** corrected implementation reference only; not a deployable infrastructure repository or proof of production readiness. The next code-bearing increment should be the organization/AFT control plane and 00-baseline/10-network layers, with static tests and mocked policy/plan checks only.
+**Status (historical snapshot):** this section records the findings and validation boundary at the time of that audit. It is not the current implementation roadmap. Sections 18–26 now contain later implementation increments and beginner walkthrough material. The guide remains a no-deploy documentation reference; no production readiness or AWS integration is implied.
 
 ## 18. Implementation increment 1 — Organizations, Control Tower, AFT and account baseline
 
@@ -6177,6 +6616,8 @@ Integration validation in a dedicated non-production account (future work, not p
 
 ## 24. Final blueprint audit: coverage, discrepancies and completion gates
 
+> **Reading note:** Section 24 is a dated audit snapshot. Use Sections 25–26 and the current completion gates for later additions. Status rows below describe the audit snapshot, not an automatically refreshed live status.
+
 **Audit scope:** Sections 1–23 of this guide were compared with the uploaded Meridian Production AWS Platform Blueprint (November 28, 2026), including its architecture, roadmap, hardening notes, operating model and day-two appendices. This is a documentation coverage audit, not a review of deployed infrastructure. No AWS account, Terraform state, Kubernetes cluster, CI workflow or production telemetry system was accessed or changed.
 
 ### 24.1 Overall assessment
@@ -6325,9 +6766,11 @@ The guide can be called a complete **implementation reference** only when:
 
 It can be called **production-ready** only after the actual environment has been deployed, secured, load-tested, audited and operated through successful incident and recovery exercises. This documentation project alone cannot establish that status.
 
-### 24.7 Audit conclusion
+### 24.7 Audit conclusion — historical snapshot
 
-The guide is now a substantial end-to-end production-scale reference, but it is not an installer and should not be represented as production-ready. Close the P0 gaps in order, then validate the complete delivery path in a non-production AWS environment. Do not add more broad architecture prose until missing controls have concrete configuration, ownership and test evidence.
+This audit records the guide's status when Section 24 was written. Sections 25 and 26 subsequently add edge implementation patterns and an orders-service vertical slice; therefore, the backlog above must be read together with Section 25.9 and the Section 26 acceptance checklist. Do not treat the historical statements in this section as a claim that later work is absent. Conversely, adding an example does not mean it has passed Terraform, Helm, Kubernetes, AWS integration, security or operational validation.
+
+The current repository remains a documentation project, not an executable infrastructure repository. The P0/P1 items that still lack concrete implementation evidence remain open, especially admission-time artifact enforcement, compliance evidence, automated restore/DR proof, full DNS/ARC resources, payment-edge integration and toolchain/schema validation.
 
 
 ---
@@ -6767,3 +7210,555 @@ This is a policy template, not a drop-in workflow. Replace action placeholders o
 5. Complete edge logging, DNS/ARC resources, private ALB listener/target-group contract and payments-account edge topology.
 
 **Validation boundary:** defects above were identified by comparing guide code/interfaces with pinned module/provider documentation and the source blueprint. No Terraform validation, Helm lint, Kubernetes schema validation, AWS API call, deployment, plan or apply was executed. Continue to label examples unvalidated until those checks run in a controlled non-production environment.
+
+---
+
+## 26. End-to-end orders service — from source commit to observed production
+
+This worked example connects the platform pieces into one vertical slice. It uses a fictional `orders` service because orders are a Tier 0 business capability in the blueprint. The example is intentionally one service, not an attempt to write all 45 microservices.
+
+**What this section proves:** how a developer change becomes an immutable image, how that image is promoted through Git, how Argo CD reconciles the desired state into EKS, how traffic reaches the pod, how the service accesses data, and how an operator detects and rolls back a bad release.
+
+**What it does not prove:** that these files exist in the current repository, that the code has been built, or that AWS resources have been deployed. All code below is illustrative and requires version/schema validation. No real payment-card data is used; the payments gateway remains a separate account and trust boundary.
+
+### 26.1 First understand the moving parts
+
+| Part | Responsibility | Analogy |
+|---|---|---|
+| Application source | Implements the orders API and business rules | The recipe |
+| Dockerfile | Packages the application and runtime | The sealed lunchbox |
+| ECR | Stores immutable built images | The approved warehouse |
+| GitHub Actions | Tests and builds the image, then publishes its digest | The factory quality line |
+| Helm chart | Describes Kubernetes objects and configurable values | The deployment template |
+| GitOps repository | Records the exact image digest and desired configuration | The approved order sheet |
+| Argo CD | Compares Git desired state with the cluster and reconciles differences | The supervisor |
+| EKS/Kubernetes | Schedules and runs the pods | The operating environment |
+| ALB/Ingress | Routes approved HTTP traffic to ready pods | The reception desk |
+| AMP/Grafana/OTel | Shows whether the service is healthy and where latency occurs | The instrument panel |
+
+The source repository and GitOps repository are deliberately separate. Application developers change application code. A protected promotion workflow changes the GitOps repository to point to the exact image digest that passed tests and approvals.
+
+### 26.2 Request flow
+
+```mermaid
+flowchart LR
+  U[Customer] --> CF[CloudFront + WAF]
+  CF --> ALB[Private ALB]
+  ALB --> ING[AWS Load Balancer Controller / Ingress]
+  ING --> SVC[Kubernetes Service]
+  SVC --> POD[orders Pods]
+  POD --> DB[(Orders Aurora context)]
+  POD --> KAFKA[MSK order events]
+  POD --> OTEL[OpenTelemetry]
+  OTEL --> AMP[AMP metrics]
+  OTEL --> TEMPO[Tempo traces]
+  OTEL --> LOGS[Approved log pipeline]
+```
+
+The diagram is logical. The private ALB and CloudFront VPC-origin security contract is defined in Section 25. Payments processor calls are not drawn as a direct database connection: the orders service calls the approved payments API boundary, and the payments service owns the processor integration.
+
+### 26.3 Example repository layout
+
+```text
+orders-service/
+  app/
+    main.py
+  tests/
+    test_health.py
+  requirements.txt
+  requirements-dev.txt
+  Dockerfile
+  .dockerignore
+  .github/
+    workflows/
+      ci.yaml
+
+platform-gitops/
+  apps/
+    orders/
+      base/
+        Chart.yaml
+        values.yaml
+        templates/
+          deployment.yaml
+          service.yaml
+          serviceaccount.yaml
+          pdb.yaml
+          hpa.yaml
+      environments/
+        prod-use1/
+          values.yaml
+          application.yaml
+```
+
+Do not confuse this illustrative service repository with the current documentation repository. The folders above are the files a future implementation repository would create.
+
+### 26.4 Build a tiny service before adding platform features
+
+**File: `app/main.py` — complete minimal teaching example.**
+
+```python
+from fastapi import FastAPI
+from pydantic import BaseModel
+import os
+
+app = FastAPI(title="Meridian Orders API")
+
+class OrderRequest(BaseModel):
+    customer_id: str
+    sku: str
+    quantity: int
+
+@app.get("/health/live")
+def live():
+    return {"status": "alive"}
+
+@app.get("/health/ready")
+def ready():
+    # In a real service, check required dependencies with a short timeout.
+    # Do not make liveness depend on the database: that can cause restart loops.
+    return {"status": "ready"}
+
+@app.post("/orders")
+def create_order(order: OrderRequest):
+    # Teaching stub only. Real code must validate inventory, idempotency,
+    # pricing, authorization and transaction boundaries.
+    return {
+        "status": "accepted",
+        "customer_id": order.customer_id,
+        "sku": order.sku,
+        "quantity": order.quantity,
+        "environment": os.getenv("APP_ENV", "local")
+    }
+```
+
+Line-by-line concepts:
+
+- `FastAPI` creates the HTTP application and maps Python functions to API routes.
+- `OrderRequest` describes the expected request body. Pydantic rejects malformed input types.
+- `/health/live` answers whether the process is alive. Kubernetes uses it to decide whether a container should be restarted.
+- `/health/ready` answers whether the process is ready to receive traffic. A production implementation checks required dependencies without hanging.
+- `/orders` is only a teaching stub. It does not write an order, reserve inventory, charge a customer or publish an event. Those business operations require a transaction/idempotency design and integration tests before this is a real service.
+
+**File: `requirements.txt`**
+
+```text
+fastapi==0.115.12
+uvicorn[standard]==0.34.0
+```
+
+**File: `requirements-dev.txt`**
+
+```text
+-r requirements.txt
+pytest==8.3.5
+httpx==0.28.1
+```
+
+These pins are illustrative, not a current approved dependency lock. A real repository should use a generated lock with hashes, dependency review and an approved update cadence.
+
+**File: `tests/test_health.py`**
+
+```python
+from fastapi.testclient import TestClient
+from app.main import app
+
+client = TestClient(app)
+
+def test_liveness():
+    response = client.get("/health/live")
+    assert response.status_code == 200
+    assert response.json()["status"] == "alive"
+
+def test_readiness():
+    response = client.get("/health/ready")
+    assert response.status_code == 200
+
+def test_order_request_shape():
+    response = client.post(
+        "/orders",
+        json={"customer_id": "customer-demo", "sku": "SKU-100", "quantity": 2},
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "accepted"
+```
+
+Run locally from the service repository:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+pytest -q
+uvicorn app.main:app --host 127.0.0.1 --port 8080
+```
+
+Expected result: three tests pass; the local API listens on port 8080. These commands create a local Python virtual environment only. They do not contact AWS.
+
+### 26.5 Package the application into a container
+
+A container image packages the application and its runtime dependencies. The image is built once, identified by a digest and promoted unchanged. Do not rebuild a different image for production after testing the same source in dev.
+
+**File: `Dockerfile` — complete illustrative multi-stage pattern.**
+
+```dockerfile
+FROM python:3.12-slim AS builder
+WORKDIR /build
+COPY requirements.txt .
+RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt
+
+FROM python:3.12-slim AS runtime
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+WORKDIR /app
+RUN addgroup --system app && adduser --system --ingroup app app
+COPY --from=builder /wheels /wheels
+COPY requirements.txt .
+RUN pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt \
+    && rm -rf /wheels
+COPY app/ ./app/
+USER app
+EXPOSE 8080
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+```
+
+The builder stage downloads/builds wheels; the runtime stage contains only the runtime dependencies and application. Running as a non-root user reduces the impact of a process compromise. Production hardening should also pin the base image by digest, scan it, generate an SBOM, verify provenance, set a read-only root filesystem where compatible, drop Linux capabilities and apply CPU/memory limits.
+
+**File: `.dockerignore`**
+
+```text
+.git
+.venv
+__pycache__
+.pytest_cache
+.env
+*.pem
+*.key
+```
+
+Local build/test commands:
+
+```bash
+docker build -t orders:local .
+docker run --rm -p 8080:8080 orders:local
+curl -fsS http://127.0.0.1:8080/health/ready
+```
+
+Expected result: Docker builds the image and curl returns a small JSON readiness response. Never include `.env`, credentials, private keys or local test data in the image.
+
+### 26.6 CI: test, scan, publish and record the digest
+
+CI should run on a pull request without AWS credentials. Publishing is a separate protected job that receives an OIDC token and assumes only the ECR publisher role. The production promotion role is separate again.
+
+**Pipeline sequence**
+
+1. Check out the exact commit.
+2. Install the pinned language toolchain and dependencies.
+3. Run unit tests and linting.
+4. Scan dependencies and source for known vulnerabilities/secrets.
+5. Build the image.
+6. Generate an SBOM and scan the image.
+7. Assume the non-production ECR publishing role through GitHub OIDC.
+8. Push an immutable commit tag to ECR and capture the returned image digest.
+9. Sign/attest the digest and store verification evidence.
+10. Open a promotion PR to the GitOps repository with the digest, not a mutable tag.
+
+**File: `.github/workflows/ci.yaml` — workflow outline, not drop-in production YAML.**
+
+```yaml
+name: orders-ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@REVIEWED_FULL_COMMIT_SHA
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@REVIEWED_FULL_COMMIT_SHA
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+      # Add pinned lint, secret, dependency and SAST tools.
+
+  image:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test]
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@REVIEWED_FULL_COMMIT_SHA
+        with:
+          persist-credentials: false
+      # Add pinned Docker build, SBOM, scan, OIDC login and ECR push steps.
+      # Capture and publish the immutable sha256 digest as a build artifact.
+      # Sign/attest the digest before any GitOps promotion is opened.
+```
+
+This deliberately leaves registry login/push and signing steps as explicit additions because they depend on the selected immutable actions, ECR account ownership, role ARNs, signing identity and provenance format. Do not copy placeholder action references into a live workflow. The trust policy must bind the exact repository and protected environment, as described in Section 9.
+
+**Digest versus tag:** `orders:main` can point to different images tomorrow. `orders@sha256:...` identifies one exact image. GitOps should deploy the digest produced by the successful CI run and verified by the admission policy.
+
+### 26.7 Deploy the service through Helm and GitOps
+
+Helm packages Kubernetes resources into a reusable chart. The chart is the template; the environment values file supplies settings for a particular cluster. GitOps stores the chart version/configuration and exact image digest that Argo CD should reconcile.
+
+**File: `charts/orders/values.yaml` — base defaults.**
+
+```yaml
+replicaCount: 3
+
+image:
+  repository: ACCOUNT.dkr.ecr.us-east-1.amazonaws.com/orders
+  digest: "sha256:REPLACE_WITH_VERIFIED_DIGEST"
+
+service:
+  port: 8080
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+serviceAccount:
+  create: true
+  name: orders
+
+podDisruptionBudget:
+  minAvailable: 2
+
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 30
+  targetCPUUtilizationPercentage: 65
+```
+
+The values above are a starting point, not capacity sizing. Meridian's 10M-user and 18,000-request/second design envelope must be validated with service-specific load tests, database connection budgets, pod density, IP capacity and node scale-up timing. A single service's replicas cannot be derived from the company-wide pod count.
+
+**File: `charts/orders/templates/deployment.yaml` — essential workload contract.**
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: orders
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: orders
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: orders
+          image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
+          ports:
+            - name: http
+              containerPort: 8080
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+```
+
+The Kubernetes API token is disabled because this service does not need to call the Kubernetes API. AWS Pod Identity uses its own projected identity token path and still requires the Pod Identity Agent, association and supported SDK; validate this exact image/runtime combination before rollout.
+
+**File: `charts/orders/templates/service.yaml`**
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: orders
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+```
+
+**File: `charts/orders/templates/pdb.yaml`**
+
+```yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: orders
+spec:
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: orders
+```
+
+**File: `charts/orders/templates/hpa.yaml`**
+
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: orders
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: orders
+  minReplicas: {{ .Values.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.autoscaling.targetCPUUtilizationPercentage }}
+```
+
+The chart also needs a ServiceAccount template, NetworkPolicy, ingress/target-group contract and environment-specific configuration. Do not add database passwords to Helm values or Git. Use Secrets Manager plus the approved External Secrets integration or another reviewed secret-delivery pattern. IAM permissions belong to the service's Pod Identity role, not the node role.
+
+#### Database and event access
+
+The production `orders` service should access only its own Aurora orders context and the approved MSK topics. The network path is private; the database security group permits the service's approved source security group on the database port. IAM/database authentication, TLS, connection pooling, schema migration and secret rotation are separate controls.
+
+The service should use an idempotency key for order creation and an outbox/transactional publishing pattern so a committed order and its event cannot silently diverge. This sample API does not implement those controls; they are a required business-logic increment before any real customer traffic.
+
+### 26.8 Register the app with Argo CD
+
+A GitOps Application tells Argo CD which Git path contains the desired configuration and which registered cluster/namespace is the destination.
+
+**File: `platform-gitops/apps/orders/environments/prod-use1/application.yaml` — illustrative Application.**
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: orders-prod-use1
+  namespace: argocd-prod
+spec:
+  project: prod-apps
+  source:
+    repoURL: https://github.com/meridian-org/platform-gitops.git
+    targetRevision: main
+    path: apps/orders/base
+    helm:
+      valueFiles:
+        - environments/prod-use1/values.yaml
+  destination:
+    name: prod-apps-use1
+    namespace: orders
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - CreateNamespace=true
+```
+
+The target cluster must already be registered with the production Argo hub and constrained by the AppProject. The hub's private network path, cluster credentials/access entry and RBAC must be tested before this Application can sync. For production, protect the GitOps branch and require a reviewed promotion PR. Keep prune disabled until deletion behavior and resource ownership have been tested.
+
+### 26.9 Release sequence and rollback
+
+| Stage | Action | Gate |
+|---|---|---|
+| Pull request | Run tests, lint, security and policy checks | All required checks pass |
+| Merge to main | Build, scan, sign and publish image | Immutable ECR digest and provenance exist |
+| Dev | GitOps PR updates dev digest | Smoke tests pass |
+| Staging | Promote the same digest | Integration, migration and rollback tests pass |
+| Production primary | Approved PR changes prod-use1 digest | Canary health and SLO analysis pass |
+| Production bake | Observe error, latency, saturation and business metrics | No error-budget burn beyond agreed thresholds |
+| DR Region | Promote the same verified digest after primary bake | DR readiness and data compatibility pass |
+
+A rollback is a Git change that restores the last known-good digest and compatible configuration. Argo CD then reconciles the cluster back to that declared version. Do not use a manual `kubectl set image` as the normal release path; it creates drift and Argo may revert it. Database changes must use expand/contract migrations so application rollback remains possible.
+
+### 26.10 Observe the service
+
+At minimum, the orders service should expose:
+
+- **Metrics:** request count, error count, request duration histogram, in-flight requests, process saturation, dependency latency, database pool usage and queue publish failures.
+- **Logs:** structured JSON with timestamp, severity, service, environment, trace ID and request ID. Never log credentials, payment data or unnecessary personal data.
+- **Traces:** inbound HTTP span plus child spans for Aurora, MSK and downstream service calls. Propagate W3C trace context.
+- **Business signals:** accepted orders, rejected orders, idempotency conflicts, order-to-event delay and synthetic checkout success.
+
+Example SLI definitions:
+
+```text
+Availability SLI = successful eligible order API requests / all eligible order API requests
+Latency SLI      = eligible order API requests completed within 1.5 seconds / all eligible requests
+```
+
+The blueprint's Tier 0 target is 99.95% availability and 1.5-second p99 latency for the money path. Agree exact request eligibility, maintenance treatment and measurement window before publishing an SLO. A pod being Ready does not prove that checkout works.
+
+### 26.11 Failure drills and acceptance
+
+| Failure injected in a controlled test | Expected behavior | Evidence to retain |
+|---|---|---|
+| Invalid request body | API rejects request without creating an order | Test output and application log |
+| Pod process exits | Kubernetes restarts/replaces it; Service sends traffic only to ready pods | Pod events and synthetic check |
+| One pod becomes unready | Traffic drains from that pod; remaining replicas serve requests | EndpointSlice and request success |
+| New image fails readiness | Canary does not receive promotion; rollout pauses/aborts | Rollout status and AnalysisRun |
+| Error rate rises after promotion | Rollback PR restores prior digest; Argo reconciles | Git history, rollout and SLO graph |
+| Argo hub unavailable | Existing pods continue serving; deployments pause | Synthetic check and Argo recovery record |
+| Aurora connection unavailable | Service fails safely, applies bounded retries/circuit breaker; no duplicate order | Dependency metrics and idempotency test |
+| MSK publish delayed | Outbox remains retryable; order/event reconciliation catches lag | Outbox age and consumer-lag dashboard |
+| Management-to-spoke route removed | Argo marks target unreachable; workload traffic continues | Route/Resolver evidence and Argo status |
+
+**Completion checklist**
+
+- [ ] The service API contract and business invariants are reviewed.
+- [ ] Unit, integration and negative tests pass.
+- [ ] Container runs as non-root and has no embedded secrets.
+- [ ] Image is scanned, has an SBOM, is signed and has verifiable provenance.
+- [ ] ECR digest is immutable and promotion uses the digest.
+- [ ] Pod Identity role is least-privilege and tested with a denied-action case.
+- [ ] Network policy and database security-group path are approved.
+- [ ] Helm templates render against pinned Kubernetes APIs.
+- [ ] Argo AppProject limits repository, destination and resource permissions.
+- [ ] Canary analysis and rollback are tested with both success and failure.
+- [ ] Metrics, logs, traces, SLOs, dashboards and alerts are reviewed.
+- [ ] Backup, restore, DR and ownership runbooks are linked.
+- [ ] Production acceptance evidence is approved by service, platform, security and operations owners.
+
+**Do not call this example production-ready when the checklist is merely written.** The sample endpoint is intentionally a stub. A real orders service needs transaction semantics, inventory reservation, payment orchestration, idempotency, authorization, schema migration, data retention, load tests and PCI-boundary review before release.
+
+---
+
