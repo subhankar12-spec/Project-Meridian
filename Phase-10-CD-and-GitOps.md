@@ -1280,10 +1280,10 @@ Phase 10 documents the Meridian CD/GitOps model from the approved GitOps pull re
 ### Primary project source
 
 - *Meridian: Production AWS Platform Blueprint: Infra and DevOps for a 10M-User Commerce Company*, Section 10 – “GitOps with Argo CD”, PDF pages 62–67. Also used: Section 3.5 machine identity (PDF page 23), Section 6 platform add-ons and multi-tenancy (PDF page 41), Section 7.4 schema compatibility (PDF page 46), Section 9 CI/GitOps hand-off (PDF pages 56–61), and Section 11 observability (PDF page 67 onward).
-- `Instruction.txt` – official 18-phase roadmap and project documentation rules.
+- `README.md` – repository navigation, scope and documentation roadmap.
+- `Phase-15-End-to-End-Implementation-Roadmap.md` – the 18-phase sequence and end-to-end delivery gates.
 - `Phase-8-CI-Pipeline.md` – immutable digest, SBOM/signature and GitOps PR hand-off.
 - `Phase-9-Application-Deployment-Architecture.md` – golden-path chart, service values, namespaces and runtime contract.
-- `AWS-Corporate-Project-Master-Progress-Tracker.md` – phase status and open decisions.
 
 ### Official technical references
 
@@ -1308,6 +1308,6 @@ Use one hub for the practical lab and retain the two-hub model as the production
 | Practical lab | One `platform-hub` | One sandbox environment; lowest operational and cost overhead |
 | Production | `mgmt-nonprod` and `mgmt-prod` in `shared-services` | Separate non-production and production control planes; production hub manages all four production workload clusters |
 
-This resolves what to build first without rewriting the PDF's production design. Phase 5 and Phase 15 use the same distinction. The two-hub production topology still requires capacity, IAM trust, cluster registrations, backup/rebuild, access boundaries and cost validation before deployment.
+This resolves what to build first without rewriting the PDF's production design. The production target has nine EKS clusters: two management clusters plus the seven workload clusters (dev, staging, perf and four production clusters). The PDF does not unambiguously assign Regions or node capacity to both management clusters; approve those values, network placement, IAM trust, cluster registrations, backup/rebuild, access boundaries and cost before deployment. Phase 5 and Phase 15 use the same distinction.
 
 Regardless of hub count, enforce AppProject source/destination/resource allowlists, least-privilege cluster credentials, protected GitOps branches and an emergency recovery path. Canary analysis must fail closed when telemetry is absent, stale or invalid. Do not claim that either hub topology is deployed until its bootstrap and recovery tests have passed.

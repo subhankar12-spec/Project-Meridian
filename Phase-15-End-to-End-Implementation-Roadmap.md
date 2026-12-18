@@ -75,7 +75,7 @@ The blueprint explicitly describes these values as design assumptions rather tha
 
 There are two roadmaps in this project, and they must not be confused:
 
-- **The project documentation roadmap** is the permanent 18-phase sequence, Phase 0 through Phase 17, defined in `Instruction.txt`.
+- **The project documentation roadmap** is the permanent 18-phase sequence in this repository: Phase 0 through Phase 17. The README provides navigation; this document describes the end-to-end delivery stages.
 - **The blueprint delivery roadmap** uses six delivery stages numbered 0 through 5: Foundations, Platform, Data and first services, Hardening and compliance, Resilience and scale, and Operate and improve.
 
 This chapter preserves the official 18-phase names. The six blueprint stages are delivery workstreams that consume the capabilities documented in Phases 0–14; they do not create, rename or replace any project phase.
@@ -1100,6 +1100,6 @@ Keep the production-only controls (multi-account Control Tower/AFT, payments iso
 
 The “approximately 14 accounts” phrase in the initial foundation build scope refers to the approximate **core landing-zone footprint**, not the mature organisation with all squad sandboxes. Use Phase 1's clarified inventory: approximately 13 core accounts (12 foundational/operational plus separate AFT management) and up to 14 additional squad sandbox accounts, for up to approximately 27 active accounts before retired accounts. The account catalogue and Control Tower/AFT configuration must be reconciled before provisioning.
 
-The implementation path uses one `platform-hub` for the practical lab and retains `mgmt-nonprod` plus `mgmt-prod` as the production target described in PDF Section 10.1. The source PDF's EKS inventory (page 37) and GitOps topology (pages 62–63) are not fully aligned; preserve that source discrepancy in the ADR and validate the production cluster inventory before provisioning.
+The implementation path uses one `platform-hub` for the practical lab and retains `mgmt-nonprod` plus `mgmt-prod` as separate production management clusters described in PDF Section 10.1. Together with dev, staging, perf and the four production workload clusters, the production target contains nine EKS clusters. The source PDF's EKS inventory (page 37) and GitOps topology (pages 62–63) are not fully aligned; preserve that source discrepancy in the ADR. The Region and capacity of both management clusters, along with network placement, IAM, recovery and cost, must be approved before provisioning.
 
 Roadmap exit criteria must distinguish: (1) documentation reviewed, (2) infrastructure/application implementation complete, (3) automated and failure-injection tests passed, and (4) operational/go-live approval. A completed documentation chapter is not evidence of a deployed or production-ready platform.

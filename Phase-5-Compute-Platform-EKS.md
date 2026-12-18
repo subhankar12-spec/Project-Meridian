@@ -149,7 +149,9 @@ The blueprint’s Section 6.1, page 35, specifies this inventory:
 
 The blueprint also says one EKS cluster per environment per Region, three AZs, and namespaces—not clusters—as the normal team tenancy boundary. Payments is the explicit exception because its account/cluster separation reduces the compliance blast radius.
 
-**Interpretation:** the table is a planning inventory, not an instruction to create all clusters in one change. The shared-services hub has a distinct platform purpose. DR cluster sizes and readiness must be proven by recovery exercises.
+**Production-target reconciliation:** Phase 10's more detailed GitOps design specifies two separate management clusters: `mgmt-nonprod` and `mgmt-prod`. Use those two clusters in the production target instead of treating the single `platform-hub` inventory row as the complete management plane. The production fleet therefore contains nine clusters: two management clusters, three non-production workload clusters (`dev`, `staging`, `perf`) and four production workload clusters (apps and payments in both Regions). The single `platform-hub` remains the practical-lab topology only. The source PDF does not fully reconcile the inventory and GitOps diagrams; the Region, node capacity, network placement, IAM, backup/rebuild design and cost for both management clusters must be approved before provisioning. Do not invent those values.
+
+**Interpretation:** the table is the blueprint's original planning inventory, not an instruction to create all clusters in one change. DR cluster sizes and readiness must be proven by recovery exercises.
 
 ### 6.2 Why not one cluster per squad?
 

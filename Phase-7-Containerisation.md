@@ -2,7 +2,7 @@
 
 **Project:** AWS Corporate Project – Meridian Commerce Platform  
 **Phase:** 7 of 18  
-**Status:** Documentation in progress  
+**Status:** Documentation complete; implementation and acceptance validation pending  
 **Primary Region:** `us-east-1`  
 **DR Region:** `us-west-2`  
 **Architecture baseline:** Meridian Production AWS Platform Blueprint, especially Sections 4–6 and 9 (PDF pages 25–29, 37–38 and 57–61).  
@@ -1059,9 +1059,9 @@ In a non-production cluster, create policy tests that reject a non-ECR image, a 
 
 ## 25. Completion checklist and project status
 
-This chapter completes the Phase 7 documentation scope once it has been reviewed and accepted. It does not prove that the ECR repositories, Terraform stacks, Dockerfiles, scanners, signatures or EKS policies have been deployed or validated in a live AWS account.
+The Phase 7 documentation scope is written. The checklist below tracks implementation-specific decisions and evidence that remain outstanding; it does not imply that ECR repositories, Terraform stacks, Dockerfiles, scanners, signatures or EKS policies have been deployed or validated in a live AWS account.
 
-**Documentation completion checklist:**
+**Implementation and acceptance evidence checklist:**
 
 - [ ] Architecture reviewed against the Meridian blueprint.
 - [ ] Exact base-image digests and service build paths confirmed by owning squads.

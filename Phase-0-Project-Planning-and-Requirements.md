@@ -375,7 +375,7 @@ The detailed FinOps implementation belongs to Phase 13.
 
 ## 15. Delivery approach and phase dependencies
 
-The project will follow the exact 18-phase roadmap in `Instruction.txt`. Work proceeds sequentially, one phase at a time.
+The project follows the 18-phase documentation roadmap in this repository: Phase 0 through Phase 17, in sequence. Use the README for navigation and Phase 15 for the end-to-end delivery roadmap. Work proceeds sequentially, one phase at a time.
 
 Phase 0 establishes the requirements and architecture baseline. Phase 1 depends on the account, environment and governance requirements established here. Subsequent phases depend on the decisions and outputs of earlier phases.
 
