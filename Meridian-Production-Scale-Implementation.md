@@ -327,6 +327,8 @@ remote_state {
 
 ## 7. EKS fleet
 
+The production target contains two management clusters plus seven workload clusters (nine total). The practical lab uses one `platform-hub` instead of the two production management clusters. Management-cluster Regions and capacity remain approval gates because the source PDF does not specify them consistently.
+
 | Cluster | Account/Region | Purpose | Nodes |
 |---|---|---|---:|
 | mgmt-nonprod | shared-services / Region TBD | Non-production Argo CD hub | Capacity TBD |
