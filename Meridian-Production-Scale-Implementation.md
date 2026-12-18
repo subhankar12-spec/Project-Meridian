@@ -4656,7 +4656,7 @@ Promotion is monotonic: an environment cannot advance to a digest that has not p
 | argocd-nonprod | `mgmt-nonprod` management cluster | dev, staging, perf | Nonprod repo credentials, RBAC and spoke role |
 | argocd-prod | `mgmt-prod` management cluster | prod-apps-use1/usw2, prod-pay-use1/usw2 | Prod-only credentials, RBAC and spoke role |
 
-Two installations on one Kubernetes cluster do not provide host-cluster failure isolation. Back up both configurations and test rebuilding the hub from Terraform bootstrap plus Git. Keep an approved emergency deployment path.
+Separate management clusters provide cluster-level failure isolation, but they do not remove shared account, network, identity or Region dependencies. Back up each hub independently and test rebuilding each from Terraform bootstrap plus Git. Keep an approved emergency deployment path.
 
 Each spoke has a dedicated argocd-spoke-deployer IAM role trusted only by its relevant hub role. The hub obtains short-lived credentials through an exec credential flow supported by the pinned Argo CD release and EKS authentication. The hub role can assume only exact spoke role ARNs; spoke Kubernetes RBAC grants only resources/namespaces allowed by AppProjects. Nonprod hub cannot assume production spoke roles. Payments role trusts only the production hub and remains inside the payments account boundary. Never distribute static kubeconfigs, long-lived tokens or cluster-admin credentials to GitHub Actions.
 
