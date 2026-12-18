@@ -1100,7 +1100,8 @@ Phase 10 will define Argo CD hub/spoke architecture, ApplicationSets, AppProject
 - Blueprint Section 10, PDF pages 62–67: GitOps repository values layout, ApplicationSets, AppProjects and Argo Rollouts; implementation belongs to Phase 10.
 - Blueprint Section 17.4–17.5, PDF pages 100–101: service values-only GitOps example and runtime deployment verification.
 - Blueprint Section 19.6, PDF page 115: infrastructure, deployment and runtime-behaviour configuration separation.
-- `Instruction.txt`: authoritative 18-phase roadmap and chapter requirements.
+- `README.md`: repository navigation, scope and documentation roadmap.
+- `Phase-15-End-to-End-Implementation-Roadmap.md`: the 18-phase sequence and end-to-end delivery gates.
 - `Phase-5-Compute-Platform-EKS.md`: cluster and add-on foundation (recorded in tracker; restore/attach if a fresh content audit is required).
 - `Phase-6-Database-and-Data-Infrastructure.md`: data dependencies and service access boundaries.
 - `Phase-7-Containerisation.md`: image compatibility, ECR and runtime security prerequisites.
