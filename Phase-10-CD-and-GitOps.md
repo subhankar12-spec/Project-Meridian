@@ -1280,7 +1280,8 @@ Phase 10 documents the Meridian CD/GitOps model from the approved GitOps pull re
 ### Primary project source
 
 - *Meridian: Production AWS Platform Blueprint: Infra and DevOps for a 10M-User Commerce Company*, Section 10 – “GitOps with Argo CD”, PDF pages 62–67. Also used: Section 3.5 machine identity (PDF page 23), Section 6 platform add-ons and multi-tenancy (PDF page 41), Section 7.4 schema compatibility (PDF page 46), Section 9 CI/GitOps hand-off (PDF pages 56–61), and Section 11 observability (PDF page 67 onward).
-- `Instruction.txt` – official 18-phase roadmap and project documentation rules.
+- `README.md` – repository navigation, scope and documentation roadmap.
+- `Phase-15-End-to-End-Implementation-Roadmap.md` – the 18-phase sequence and end-to-end delivery gates.
 - `Phase-8-CI-Pipeline.md` – immutable digest, SBOM/signature and GitOps PR hand-off.
 - `Phase-9-Application-Deployment-Architecture.md` – golden-path chart, service values, namespaces and runtime contract.
 - `AWS-Corporate-Project-Master-Progress-Tracker.md` – phase status and open decisions.
