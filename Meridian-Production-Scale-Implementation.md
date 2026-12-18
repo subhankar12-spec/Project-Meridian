@@ -3875,3 +3875,159 @@ Integration validation in a dedicated non-production account (future work, not p
 - [AMP pricing](https://aws.amazon.com/prometheus/pricing/)
 
 **Status:** operating model, telemetry architecture, SLO patterns, alerting, incident response, FinOps, capacity and acceptance gates documented. Configuration fragments and policy thresholds are implementation patterns; they have not been applied, load-tested or integration-tested. PagerDuty/Slack integrations, actual dashboards, SLO baselines and service-level ownership data remain to be supplied and validated by the organization.
+
+---
+
+## 24. Final blueprint audit: coverage, discrepancies and completion gates
+
+**Audit scope:** Sections 1–23 of this guide were compared with the uploaded Meridian Production AWS Platform Blueprint (November 28, 2026), including its architecture, roadmap, hardening notes, operating model and day-two appendices. This is a documentation coverage audit, not a review of deployed infrastructure. No AWS account, Terraform state, Kubernetes cluster, CI workflow or production telemetry system was accessed or changed.
+
+### 24.1 Overall assessment
+
+The guide now provides an end-to-end architecture and implementation patterns for account vending, networking, Terraform layers, EKS, data stores, CI/supply chain, GitOps, progressive delivery, observability, backups/DR and FinOps.
+
+It is **not a verified copy-and-run implementation**. Several controls remain high-level, and important acceptance evidence has not been built. Highest-priority gaps are edge protection and traffic recovery, admission-time supply-chain enforcement, compliance evidence mapping, automated restore/game-day procedures, and executable schema/plan validation.
+
+Status definitions: **Covered** means design and responsibilities are represented; **Partial** means a control, artifact or test is missing; **Open** means no sufficiently concrete implementation is documented; **Decision required** means the source blueprint itself contains competing values or architectural choices.
+
+### 24.2 Blueprint coverage matrix
+
+| Blueprint capability | Current guide coverage | Status | Required closure |
+|---|---|---|---|
+| Organizations, Control Tower, AFT, account baselines | Sections 18–19 | Covered / decision required | Approve final account count, AFT account and OU ownership |
+| IAM Identity Center, JIT, SCPs, delegated security | Sections 18–19 | Partial | Validate permission sets, JIT workflow, SCP tests and break-glass evidence |
+| IPAM, VPCs, TGW segmentation, endpoints, firewall, DNS firewall, Flow Logs | Sections 1, 5, 19 | Partial | Validate complete route matrix, inspection paths and packet-flow tests |
+| CloudFront, WAF, Shield Advanced, private ALB via VPC origin | Sections 1, 19 | Partial | Specify edge stack, WAF rules, Shield response ownership, origin restrictions and logs |
+| Terraform layers 00–60, state, plan/apply, policy and drift | Sections 6, 14–16, 19 | Partial | Pin providers/modules; validate state recovery, drift, policy tests and approval boundaries |
+| EKS, Karpenter, Bottlerocket, Graviton, workload identity, add-ons | Section 20 | Covered / validation open | Lock compatible versions and validate module/add-on/CRD schemas |
+| Golden path, GitHub OIDC, ECR, SBOM, signing, provenance | Section 21 | Partial | Add private package proxy and admission enforcement test |
+| Argo CD hub/spoke, ApplicationSets, Rollouts | Section 21 | Partial | Resolve management-cluster topology; validate registration, AppProjects and failover |
+| Aurora, DynamoDB, Valkey, OpenSearch, MSK, S3 | Section 22 | Covered / validation open | Validate instance, storage, partition, table and consistency assumptions |
+| Backups, Vault Lock, replication, restore | Sections 12, 22 | Partial | Automate weekly isolated restore, integrity checks, restore-time evidence and drills |
+| AMP, Grafana, OTel, logs, traces, SLOs and alerts | Section 23 | Partial | Add external watchdog, persistent queues, workspace isolation and tested dashboards/routes |
+| Reliability, capacity, load shedding, feature flags, game days | Sections 1, 20, 23 | Partial | Add game-day calendar, failure-injection scope, traffic-shedding policy and evidence |
+| PCI DSS 4.0, SOC 2 Type II, CCPA/CPRA | Sections 18, 20–23 | Partial | Build control/evidence map, data inventory, retention/deletion workflow and owners |
+| FinOps, CUR 2.0, budgets, anomalies, split allocation | Sections 13, 23 | Covered / validation open | Verify CUR pipeline, pod allocation, budget actions and showback calculations |
+| L2 ticket/change/handover, Linux/DNS/TLS, Ansible/Jenkins | Sections 15, 23 | Partial / scope decision | Add only operational runbooks relevant to the selected production toolchain |
+
+### 24.3 Critical missing implementation details
+
+#### A. Edge protection and origin architecture
+
+The blueprint's request path is CloudFront + WAF + Shield Advanced, using a CloudFront VPC origin to reach an internal ALB. The guide mentions CloudFront/WAF and internal load balancing but does not yet specify the complete edge control set.
+
+Production closure requires:
+- CloudFront distribution/origin architecture, TLS policy, cache behaviors, fail-closed origin restrictions and VPC-origin dependencies.
+- WAF managed rule groups, rate rules, bot protection scope, count-to-block rollout, exception ownership and Firehose-to-S3 logging.
+- Shield Advanced protected resources, DDoS response ownership, emergency contacts and runbook.
+- Route 53 health checks and Application Recovery Controller routing controls, safety rules and operator authorization.
+- ALB deletion protection, access logs, TLS policy, readiness gates and origin-only reachability.
+- Edge synthetic checks and a tested origin failover.
+
+Do not expose a public ALB as an undocumented shortcut if the intended design is a private origin.
+
+#### B. Admission-time supply-chain enforcement
+
+Section 21 covers build, scan, SBOM, signing and provenance, but production acceptance also requires admission-time digest verification. Add a concrete Kyverno policy contract that:
+- accepts only approved registries and immutable image digests;
+- verifies cosign signature and provenance identity against the expected repository/workflow;
+- rejects unsigned, untrusted or revoked artifacts;
+- starts in audit mode, measures violations, then moves to enforce mode;
+- has a tested emergency digest-revocation and rollback procedure.
+
+Add a private package proxy with namespace/allowlist rules to reduce dependency-confusion risk. Build, sign, promote, deploy and admit must remain distinct identities; Argo CD is the only normal production deployer.
+
+#### C. Compliance and evidence
+
+The guide references PCI isolation and security controls, but does not yet provide a complete PCI DSS 4.0 / SOC 2 Type II / CCPA/CPRA evidence map. Create a control register with control ID, requirement, technical enforcement, evidence source, retention, owner, review cadence and exception process.
+
+Include cardholder-data flow and PCI boundary diagrams; tokenization boundaries; encryption/key ownership and rotation; secrets rotation; JIT and privileged-access review; vulnerability, provenance, patching and runtime detection evidence; data inventory/classification, retention and deletion workflow; privacy-reviewed telemetry; immutable audit logs; and periodic access recertification.
+
+A control named in Terraform is not evidence that it is effective. Evidence must come from an observed test or configuration state and have an owner.
+
+#### D. Disaster recovery and resilience exercises
+
+The blueprint defines Tier 0 RTO 30 minutes and component-specific RPOs. Architecture and failover sequencing are documented, but operational acceptance needs repeatable exercises:
+- quarterly human-authorized regional failover and planned failback;
+- weekly isolated Aurora restore with row-count/integrity checks and measured restore duration;
+- restore tests for DynamoDB, S3, OpenSearch, Terraform state and Git repositories;
+- MSK replication lag and consumer offset/replay validation;
+- payment processor reconciliation for in-flight authorizations;
+- Route 53 ARC safety and break-glass rehearsal;
+- game-day records with hypothesis, blast radius, abort conditions, timeline, evidence and corrective actions.
+
+Do not claim an RTO/RPO is achieved until the complete business workflow—not merely database promotion—meets it in a timed exercise.
+
+#### E. Monitoring the monitoring system
+
+Complete Section 23 with persistent OTel exporter queues where supported by the selected collector/exporter/storage; independent external watchdog alerting so total AMP/Grafana/collector outage is detectable; isolated workspaces per environment and team-level Grafana roles; high-resolution versus downsampled retention; and a tested responder fallback when the primary observability Region is unavailable.
+
+#### F. Terraform and platform operations
+
+Before calling the infrastructure executable, add:
+- provider/module version locks and reproducible toolchain manifest;
+- fmt, validate, TFLint, security scanning and policy-as-code checks;
+- plan artifact retention, approval provenance, apply-role separation and state-lock recovery;
+- scheduled drift detection with reviewed remediation (never auto-apply drift);
+- import/move/state-recovery procedures and tested state backup restore;
+- dependency-aware apply ordering and blast-radius documentation per state;
+- acceptance tests for route isolation, account guardrails, KMS policies, private endpoints and EKS access boundaries.
+
+### 24.4 Source-document discrepancies that must remain visible
+
+The uploaded blueprint itself contains multiple versions/figures. Do not silently pick whichever value looks convenient.
+
+| Topic | Conflicting source statements | Treatment |
+|---|---|---|
+| Account count | Headline says about 14 accounts; detailed account/OU tables imply a different count when all management, security, log, network, shared, data, payment, workload and sandbox accounts are counted | Keep the account manifest as an ADR; obtain an approved final account list before vending |
+| Argo management topology | Summary says a management cluster; detailed diagrams describe hub-and-spoke and multiple operational contexts | Keep the current topology decision explicit; two Argo instances on one cluster are not independent failure domains |
+| Aurora cluster count | Overview references four contexts in some places; detailed data section enumerates five including payments | Retain five bounded contexts until data owners approve consolidation |
+| EKS version | Blueprint uses Kubernetes 1.34; AWS support lifecycle has moved beyond that as a standard-support choice | Re-check AWS lifecycle and add-on compatibility at implementation time |
+| Black Friday incremental cost | Copies of the blueprint show USD 25k–35k and USD 60k–80k estimates | Treat as unresolved scenarios; produce current pricing model with Region, duration, storage, transfer and service assumptions |
+| Black Friday node scale | Blueprint says about 2.3x nodes for five days; this is not a fixed pod/node count | Validate with representative load test and Karpenter capacity plan |
+| Warm standby cost | Detailed section estimates USD 55k–70k/month; headline spend is approximately USD 450k/month | Track standby separately and validate replicated data/compute assumptions |
+
+Earlier sections already record account, Argo and Aurora decisions in ADR form. This audit does not overwrite them; it identifies which need architecture-owner approval.
+
+### 24.5 Prioritized completion backlog
+
+**P0 — required before any production deployment**
+1. Approve final AWS account/OU manifest and payments PCI boundary.
+2. Complete CloudFront VPC origin, WAF, Shield Advanced, private ALB, Route 53 ARC and failover controls.
+3. Implement Kyverno signature/provenance admission and private package proxy controls.
+4. Complete PCI DSS 4.0, SOC 2 Type II and CCPA/CPRA control/evidence mapping.
+5. Lock Terraform providers/modules and run schema, policy, plan and security validation across every layer.
+6. Prove workload identity, network segmentation, encryption, secrets rotation and privileged-access boundaries.
+7. Execute timed restore and regional DR exercises demonstrating Tier 0 RTO/RPO.
+
+**P1 — required for operational readiness**
+1. Build real AMP/Grafana dashboards, SLO rules, alert routes and external watchdog.
+2. Implement OTel persistent-queue strategy and telemetry isolation by environment.
+3. Automate backup restore verification and evidence reporting.
+4. Run peak-load, AZ-loss, dependency-failure and regional failover game days.
+5. Implement CUR 2.0, EKS split cost allocation, budgets, anomaly notifications and squad showback.
+6. Complete per-service catalogue, on-call ownership, runbooks and escalation integration.
+
+**P2 — maturity and optimisation**
+1. Add automated dependency/SBOM policy and package-proxy reporting.
+2. Tune telemetry retention, sampling, cardinality and cost per service.
+3. Add recurring drift, access recertification and evidence collection reports.
+4. Improve DORA, SLO and cost-per-order reporting using actual production data.
+5. Revisit warm-standby sizing and commercial commitments after measured traffic.
+
+### 24.6 Definition of done for this documentation project
+
+The guide can be called a complete **implementation reference** only when:
+- [ ] Every P0 item has a concrete design, named owner, implementation location and test procedure.
+- [ ] Every architecture decision record has an approver and revisit trigger.
+- [ ] Every Terraform example is compatible with pinned provider/module versions.
+- [ ] CI, policy, YAML, Helm and Terraform examples pass static validation.
+- [ ] A non-production integration environment proves identity, network, data, supply-chain, GitOps and observability flows.
+- [ ] DR and restore exercises have timestamped evidence against required RTO/RPO.
+- [ ] The guide distinguishes validated code from illustrative pseudocode and untested patterns.
+
+It can be called **production-ready** only after the actual environment has been deployed, secured, load-tested, audited and operated through successful incident and recovery exercises. This documentation project alone cannot establish that status.
+
+### 24.7 Audit conclusion
+
+The guide is now a substantial end-to-end production-scale reference, but it is not an installer and should not be represented as production-ready. Close the P0 gaps in order, then validate the complete delivery path in a non-production AWS environment. Do not add more broad architecture prose until missing controls have concrete configuration, ownership and test evidence.
