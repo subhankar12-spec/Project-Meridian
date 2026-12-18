@@ -56,6 +56,10 @@ Every implementation example in a phase must say which target it belongs to, lis
 
 **Implementation status today:** the repository contains the PDF and Markdown documentation only. It does not currently contain Terraform modules, Kubernetes manifests, Helm charts, application source, CI workflows or test automation. Therefore the project is currently a detailed design/implementation guide, not an implementation-heavy code repository.
 
+## End-to-end implementation guide
+
+The [Single-Service End-to-End Implementation](Meridian-Single-Service-End-to-End-Implementation.md) chapter contains the sample application, tests, Dockerfile, Kubernetes manifests, Argo CD Application, GitHub Actions workflow and optional ECR/OIDC steps in one Markdown document. Follow it in order: local first, AWS only after the local path works.
+
 ## Architecture governance
 
 The phase documents are not independent specifications. Where a cross-phase inventory or decision differs, the relevant architecture owner must approve one canonical answer and update all affected chapters together. In particular, review:
