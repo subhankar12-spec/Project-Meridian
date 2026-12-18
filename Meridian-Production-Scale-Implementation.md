@@ -771,6 +771,53 @@ Pin providers, modules, Helm charts, base-image digests and GitHub Actions full 
 
 ## 18. Implementation increment 1 — Organizations, Control Tower, AFT and account baseline
 
+### Beginner walkthrough — understand the account factory before configuring it
+
+#### The problem this layer solves
+
+An AWS account is an isolation and ownership boundary, not merely another folder in the console. Meridian has separate production, payments, security, network, data and non-production responsibilities. If every engineer and workload shared one account, a mistaken policy, compromised credential or noisy workload could affect unrelated systems. Separate accounts reduce the blast radius and let teams apply different controls, budgets, audit rules and operational ownership.
+
+Think of the organization as the company-wide control plane. Organizational Units (OUs) group accounts by risk or purpose. Service Control Policies (SCPs) set the maximum permissions available in an OU or account; they do not grant permissions. IAM policies and roles inside an account still decide what an identity can do within that maximum.
+
+#### The moving parts and their jobs
+
+- **AWS Organizations** creates the organization, accounts, OUs and policy attachment points.
+- **Control Tower** establishes a governed landing zone: account structure, baseline controls, central logging and audit integration.
+- **Account Factory for Terraform (AFT)** automates repeatable account requests and customizations through version-controlled repositories and pipelines.
+- **Account baseline** is the set of controls every account receives: logging, security enrollment, KMS, tags, budgets, approved Regions and execution roles.
+- **Workload stacks** are deliberately separate. They must not start until the account baseline is complete.
+
+AFT is not a magic Terraform resource that creates the entire organization in one apply. It is an account-provisioning framework with prerequisite infrastructure, dedicated repositories and pipelines. Treat its upstream release and interface as versioned dependencies. The example later in this section illustrates the request intent; compare it with the exact request schema of the pinned AFT release before treating it as executable.
+
+#### Follow one account request end to end
+
+1. A squad owner submits a reviewed account request with a unique email, account name, OU, owner, cost centre, data classification and approved Regions.
+2. Review automation rejects missing ownership metadata, duplicate email/name, invalid OU and unapproved Region requests.
+3. The protected AFT request pipeline processes the request. Account creation/enrolment is asynchronous; a merged PR does not mean the account is ready.
+4. AFT account customizations install the account baseline. Central security services receive the account's logs and findings.
+5. A readiness check confirms baseline roles, Config/CloudTrail coverage, KMS access, budgets, tags and policy inheritance.
+6. Only then can the network stack attach the account to shared network services.
+
+The key dependency is **account exists → governance enrolled → baseline ready → network attached → workloads permitted**. Do not collapse these into one opaque pipeline.
+
+#### Understand the example before editing it
+
+In the AFT request example, AccountEmail is the unique AWS account root email, AccountName is the human-readable account name, ManagedOrganizationalUnit selects the OU, and account_tags provide ownership and cost metadata. account_customizations_name selects a customization set. These values are inputs to the account-vending workflow; they are not IAM permissions and do not themselves prove the baseline ran.
+
+Before implementing, create a field contract: source of each value, validation rule, owner, whether it is immutable, and where the pipeline records its result. Never place real personal email addresses, account IDs or secrets in this learning repository.
+
+#### Failure cases a platform engineer must anticipate
+
+- **Request accepted but account not ready:** pipeline status is not the same as baseline completion. Keep a state machine and readiness report.
+- **Wrong OU:** account may inherit inappropriate SCPs or miss required controls. Test the effective policy set before moving workloads.
+- **SCP blocks a service-linked role or Control Tower operation:** test service integrations and break-glass paths in a disposable governed test OU before broad attachment.
+- **Central log delivery denied:** validate destination bucket policy, KMS key policy and source service delivery permissions together.
+- **Duplicate or malformed request:** reject before account vending; do not rely on a later AWS API failure.
+
+#### No-deploy exercise and evidence
+
+Create a sample request for sandbox-checkout using fake values. Write tests for valid request, duplicate email, unknown OU, missing cost centre and forbidden Region. Validate JSON/HCL syntax and policy logic locally. The evidence is the test report plus the rendered intended OU/tag/policy assignment—not a claim that an AWS account was created. A real production rollout additionally requires a controlled test organization, AWS integration tests, security review and operational ownership sign-off.
+
 ### Execution sequence
 
 1. Resolve account-count, OU, ownership and Region decisions in [18.1](#181-architecture-decisions-before-account-vending).
@@ -1180,6 +1227,64 @@ Increment 1 is complete only when all evidence exists:
 ---
 
 ## 19. Network foundation — IPAM, VPCs, Transit Gateway and inspection
+
+### Beginner walkthrough — trace a packet, not just a Terraform module
+
+#### The problem this layer solves
+
+A VPC is a logically isolated network in one AWS Region. A subnet is a range of IP addresses inside that VPC, placed in one Availability Zone. A route table decides the next hop for traffic leaving a subnet. Security groups are stateful virtual firewalls attached to network interfaces; Network ACLs are stateless subnet-level filters. These controls solve different problems and must not be treated as interchangeable.
+
+Meridian has many accounts and two Regions. The network design must prevent overlapping IP ranges, keep payment traffic isolated, provide controlled shared services, inspect egress and preserve a usable path during regional recovery.
+
+#### The packet path in plain language
+
+For an application pod calling an approved external service, the conceptual path is: pod network interface → node/VPC networking → subnet route table → Transit Gateway attachment → inspection route domain → Network Firewall policy → approved egress path. The return path must be symmetric through the stateful inspection appliance. A route existing in one direction is not enough.
+
+For service-to-service traffic between accounts, the path depends on VPC routes, TGW attachment association/propagation, TGW route-table entries, security groups, firewall policy and application authentication. A TGW route table chooses connectivity; it does not inspect or authorize the application request.
+
+#### Learn the network building blocks
+
+- **IPAM:** central inventory and allocator for CIDR blocks. It prevents two VPCs from receiving overlapping address ranges.
+- **VPC:** account/Region network boundary.
+- **Availability Zone:** independent failure domain. Subnets are AZ-specific; use all three planned AZs.
+- **Public subnet:** has a route to an Internet Gateway. In this design, only explicitly approved edge/NAT components belong here; application nodes do not.
+- **Private application subnet:** hosts internal workloads and internal load balancers.
+- **Database subnet:** isolated subnet group for data services; it should not be directly internet-routable.
+- **Transit Gateway (TGW):** regional network hub connecting VPC attachments. Its route tables segment connectivity.
+- **AWS RAM:** shares selected network resources, such as TGW, with other accounts.
+- **Network Firewall:** stateful/stateless traffic inspection and policy enforcement.
+- **Route 53 Resolver:** DNS resolution and forwarding between VPCs and corporate/on-premises DNS.
+
+#### Why the /16 is not a subnet
+
+The blueprint assigns a /16 VPC range per account/Region. That is the parent address block. It must be divided into smaller non-overlapping subnet CIDRs across three AZs. The example subnet ranges are illustrative allocations, not a second source of truth. The actual implementation should calculate child ranges from the IPAM-assigned VPC CIDR and validate that every subnet is inside the parent, unique and mapped to the intended AZ.
+
+#### Build and verify in dependency order
+
+1. Define IPAM pools and allocation rules centrally.
+2. Allocate a VPC CIDR to one account/Region.
+3. Define subnet sizes and AZ mapping; calculate ranges from the allocation.
+4. Create VPC endpoints, route tables and security boundaries.
+5. Create TGW and RAM sharing in the network-hub account.
+6. Create VPC attachments; explicitly associate each attachment with the correct TGW route table.
+7. Add only the required propagation/static routes.
+8. Insert inspection and DNS services, then validate forward and return paths.
+9. Test prohibited paths, especially prod-to-nonprod and broad access into payments.
+
+Do not begin with the TGW because it is visually central. IP allocation and subnet design are prerequisites.
+
+#### Common failure modes
+
+- **Overlapping CIDRs:** peering/attachment connectivity becomes ambiguous or impossible. Catch this in the IPAM allocation test, before creating VPCs.
+- **Wrong TGW association:** an attachment lands in a route domain with broader access than intended.
+- **Missing return route:** one-way reachability or intermittent timeouts.
+- **Asymmetric firewall routing:** stateful inspection drops return traffic.
+- **DNS works in one VPC only:** Resolver rules/endpoints and security groups are incomplete.
+- **Private subnet with unintended internet path:** inspect all route tables and NAT/IGW paths; subnet names are not security controls.
+
+#### No-deploy exercise and evidence
+
+Use a local CIDR test to prove every planned VPC and subnet is non-overlapping and contained by its parent. Represent TGW associations, propagations and allowed flows as data, then test that payments cannot be reached from non-payment workloads except through the explicitly approved payment API path. Record route intent and negative-test output. Static tests cannot prove AWS Reachability Analyzer, firewall behavior or real packet symmetry; those require controlled non-production integration tests.
 
 ### Execution sequence
 
@@ -1670,6 +1775,59 @@ Retain plan, route diff, attachment IDs, policy diff, approvers, validation outp
 ---
 
 ## 20. EKS foundation — cluster fleet, identity, compute and operations
+
+### Beginner walkthrough — understand what Kubernetes is managing on AWS
+
+#### Start with the layers
+
+Kubernetes is the system that schedules and manages containers. Amazon EKS operates the Kubernetes control plane for you; Meridian still owns cluster configuration, worker compute, networking, identity, add-ons, workload policies and upgrades.
+
+- **Cluster/control plane:** Kubernetes API and controllers that store desired state and make scheduling decisions.
+- **Node:** a VM (EC2 instance) that runs pods. In this design Karpenter provisions nodes from approved capacity definitions.
+- **Pod:** the smallest schedulable Kubernetes unit, usually one application container plus tightly coupled sidecars.
+- **Deployment:** declares the desired number and version of stateless application pods.
+- **Service:** stable in-cluster network identity for a changing set of pods.
+- **Namespace:** logical grouping, not a hard security boundary by itself.
+- **Add-on/controller:** software extending cluster capabilities, such as VPC CNI, CoreDNS, EBS CSI, AWS Load Balancer Controller and Karpenter.
+
+EKS does not automatically make workloads secure or highly available. The platform team must define access, network policies, pod security, capacity, observability and recovery.
+
+#### Why Meridian has eight clusters
+
+The fleet separates platform management, non-production stages, performance testing, production applications and production payments across two Regions. This is an intentional blast-radius and operational boundary. Do not reduce it to one local cluster just because the no-deploy exercise cannot create eight real clusters.
+
+Each cluster needs an inventory record: account, Region, environment, purpose, Kubernetes version, endpoint mode, encryption key, subnet IDs, node pools, add-ons, identity owners, upgrade window, backup/recovery expectation and cost owner.
+
+#### Trace a workload from Git to a running pod
+
+A developer merges application code. CI builds and scans an image, signs it and publishes it to ECR. A reviewed GitOps change updates the desired image digest. Argo CD compares Git's desired state with the cluster's observed state and applies the approved manifests. The Kubernetes scheduler places pods on nodes with sufficient CPU, memory, architecture and topology. Karpenter observes unschedulable pods and provisions a matching node. Readiness probes determine when the pod can receive traffic.
+
+This distinction matters: **Argo CD changes Kubernetes desired state; Karpenter supplies compute; neither builds or approves the application artifact.**
+
+#### Workload identity: two identities, two purposes
+
+A Kubernetes service account identifies a workload inside the cluster. AWS IAM authorizes calls to AWS APIs. EKS Pod Identity associates the Kubernetes identity with an IAM role under tightly scoped trust conditions. The Pod Identity Agent and supported AWS SDK credential provider path are required. Do not confuse this with the Kubernetes API bearer token used by a pod to call Kubernetes itself. Disable automatic Kubernetes token mounting for workloads that do not need Kubernetes API access, but verify the Pod Identity credential path separately.
+
+#### Capacity is a scheduling problem, not only an EC2 count
+
+Kubernetes schedules based on pod resource requests, not observed average CPU alone. A cluster can have spare CPU and still fail to schedule a pod because memory, architecture, taints, topology spread, pod density, IP addresses or a PVC constraint is unavailable. Model requests and limits for every service, then test the fleet against normal and event peak envelopes. The blueprint's ~550 normal peak and up to 1,600 event peak pods are planning constraints, not proof that the selected node shapes can fit them.
+
+#### Build order and failure cases
+
+1. Finalize cluster inventory, account/Region ownership and version policy.
+2. Define VPC/subnet dependencies and private API endpoint access.
+3. Define encryption, EKS access entries and administrative roles.
+4. Install required managed add-ons in dependency order.
+5. Configure workload identity and prove least privilege.
+6. Configure Karpenter NodePools/EC2NodeClasses and disruption budgets.
+7. Add namespace, quota, admission, network and pod-security controls.
+8. Onboard workloads through GitOps only after platform health checks pass.
+
+Typical failures include pods stuck Pending (requests/taints/architecture/IP capacity), AccessDenied from a bad Pod Identity trust or permission policy, image pull failures (ECR/network/role), DNS failures (CoreDNS/VPC resolver), and nodes that never join (bootstrap, security group, endpoint or IAM issue). Troubleshooting must start from the symptom and inspect pod events, scheduler messages, node conditions, controller logs and AWS identity/network dependencies—never blindly increase node count.
+
+#### No-deploy exercise and evidence
+
+Render and schema-validate the manifests against the pinned Kubernetes and CRD versions. Unit-test NodePool constraints and Pod Identity trust conditions. Create negative tests proving an unapproved service account cannot assume the role and a payments namespace cannot use an apps-only role. These checks validate configuration logic, not an actual EKS control plane, scheduler or AWS credential exchange. A production gate requires a disposable non-production cluster test and measured load/upgrade exercises.
 
 ### Execution sequence
 
@@ -2362,6 +2520,49 @@ Static checks run in CI without AWS credentials:
 ---
 
 ## 21. Application delivery — CI, artifact trust, GitOps and progressive release
+
+### Beginner walkthrough — separate source code, artifact, desired state and runtime
+
+#### Four different things are involved
+
+1. **Source code:** the application and its tests in the developer repository.
+2. **Artifact:** the immutable container image produced by CI and stored in ECR. A digest identifies exact image content; a mutable tag such as latest does not.
+3. **Desired state:** version-controlled Kubernetes configuration in the GitOps repository. It declares which image digest and configuration should run in each environment.
+4. **Runtime state:** what Kubernetes is actually running now.
+
+The delivery system connects these four states while preserving review, identity, provenance and rollback. A successful image build is not a deployment. A successful GitOps sync is not proof that the application is healthy.
+
+#### Follow one release
+
+A pull request runs tests and static checks. After merge, a protected workflow obtains short-lived AWS credentials through GitHub OIDC. It builds the image, scans it, creates an SBOM, signs the digest and emits provenance. The image is pushed to ECR. A promotion process opens a GitOps change containing the immutable digest. Review and policy gates approve promotion. Argo CD reconciles the GitOps repository into the target cluster. Argo Rollouts gradually shifts traffic while analysis checks service health. Failed analysis pauses or aborts the rollout; the operator follows the rollback runbook.
+
+#### Why OIDC and immutable digests matter
+
+GitHub OIDC allows AWS to trust a narrowly scoped workflow identity without storing a long-lived AWS access key in GitHub. The trust policy should constrain repository, branch/environment and audience. ECR permissions should be limited to the required repositories and actions. The image digest ties deployment to exact bytes; signatures and provenance provide evidence about who built those bytes and how.
+
+A signature alone does not guarantee that an image is safe. Admission policy must verify the expected signer/identity and provenance policy, and the rollout must still monitor runtime behavior.
+
+#### Understand the GitOps control loop
+
+Argo CD continuously compares Git's declared state with Kubernetes state. If someone manually edits a managed object, Argo may detect drift and restore Git's desired configuration. This is why emergency changes need a documented process and follow-up Git commit; otherwise the controller can undo the manual fix. AppProjects, cluster registration and repository credentials are security boundaries, not just organizational conveniences.
+
+#### Progressive delivery in practical terms
+
+A canary sends a small, controlled portion of traffic to a new version before expanding. Analysis should compare meaningful signals—error rate, latency, saturation and business outcomes—against an agreed baseline. A rollout needs explicit pause windows, minimum sample counts, abort thresholds, manual approval points and a safe stable revision. Do not treat a syntactically valid Rollout object as proof that its metrics query is correct.
+
+#### Failure cases
+
+- OIDC subject is too broad: another branch/repository may obtain credentials.
+- Workflow has write permissions it does not need: compromise can mutate source or releases.
+- Mutable image tag is promoted: the running bytes can change without a Git diff.
+- SBOM/signature is produced but not verified at admission: trust evidence is decorative.
+- Argo has cluster-admin everywhere: compromise of a delivery hub has excessive blast radius.
+- Canary analysis has no samples or wrong labels: rollout may stall or approve incorrectly.
+- GitOps rollback restores manifests but not a destructive database migration: application and schema compatibility must be designed together.
+
+#### No-deploy exercise and evidence
+
+Build a mocked pipeline contract that asserts permissions, required test/scan/sign steps, digest-only promotion and protected environments. Validate workflow YAML and policy expressions. Unit-test positive and negative OIDC claims and canary query fixtures. Do not execute AWS login, push to ECR or sync Argo in this no-deploy repository. A real acceptance gate needs a sandbox AWS account, disposable cluster, test registry, signature verification and an observed canary/rollback exercise.
 
 ### Execution sequence
 
@@ -3071,6 +3272,43 @@ Live acceptance tests required before production approval (not performed here):
 
 ## 22. Data platform — transactional stores, event streaming, cache, search, lake and recovery
 
+### Beginner walkthrough — choose storage by the question the application asks
+
+#### One database is not the answer to every problem
+
+Meridian uses several data technologies because its services have different access patterns and correctness requirements:
+
+- **Aurora PostgreSQL:** relational transactions, constraints and queries where consistency and relationships matter (orders, inventory, catalogue, identity and the separate payments context).
+- **DynamoDB:** key-based, high-scale access patterns with predictable partition/sort-key queries.
+- **Valkey:** low-latency cache. It is an optimization, not the authoritative record for an order or payment.
+- **OpenSearch:** search and filtering over an indexed view. It can be rebuilt from authoritative data/events.
+- **MSK/Kafka:** durable event stream that lets services communicate asynchronously. Events must define schema, key, retention and replay behavior.
+- **S3 data lake:** durable object storage for analytics and governed datasets, not a replacement for transactional databases.
+
+For every dataset, document its system of record, owner, classification, writer, readers, retention, encryption key, backup method, RPO/RTO and deletion behavior.
+
+#### Understand the consistency boundaries
+
+A database transaction is not automatically atomic across Aurora, DynamoDB, MSK, cache and search. For example, an order service may commit an order in Aurora and then publish an OrderCreated event. If the database commit succeeds but event publication fails, downstream services miss the event. The transactional outbox pattern writes the business change and an outbox row in the same database transaction; a publisher later delivers the event and marks it processed. Consumers must be idempotent because retries and duplicate delivery are normal distributed-systems behavior.
+
+A cache can be stale. Search is eventually consistent. A Kafka consumer can replay. A database restore can lose writes after its recovery point. These are not implementation bugs by themselves; the design must make them safe and visible.
+
+#### Capacity and connection management
+
+The blueprint's traffic and event figures are platform-level planning inputs. Translate them into per-service read/write rates, payload sizes, hot keys, connection counts, storage growth, retention and peak multipliers. Aurora connection storms often happen when every pod opens a large connection pool during scale-out. Set pool limits, use RDS Proxy where justified, budget connections per service and test failover behavior. DynamoDB partition-key design must distribute load; a single hot key can throttle a table even when aggregate capacity appears sufficient.
+
+#### Schema changes and event evolution
+
+Use expand–migrate–contract for database changes: add backward-compatible schema, deploy code that can work with old and new shape, backfill/dual-read or dual-write carefully, then remove old schema only after every consumer is compatible. Event schemas need compatibility rules and versioned contracts. Never assume rolling back application code can reverse an irreversible data migration.
+
+#### Recovery is more than enabling backups
+
+A backup is useful only if it can be restored within the required RTO and RPO. Cross-Region replication, backup vault isolation, encryption-key access, credentials, network paths, cluster capacity and application validation all matter. A restore test should measure elapsed time and verify business invariants—not just show that an AWS restore API returned success. Payments recovery must also reconcile in-flight authorizations, idempotency keys and processor state before reopening writes.
+
+#### No-deploy exercise and evidence
+
+Create data ownership records and test fixtures for duplicate events, out-of-order events, consumer replay, stale cache, schema compatibility and failed outbox publication. Validate backup policies and restore runbook completeness statically. Mocked tests can prove consumer idempotency logic only if the actual application code is present; otherwise label them as contract tests. They cannot establish Aurora throughput, DynamoDB partition behavior, MSK replication lag or measured RTO/RPO. Those require representative non-production data and timed recovery exercises.
+
 ### Execution sequence
 
 1. Assign data ownership and service boundaries, then confirm the sizing baseline in [22.1](#221-data-architecture-and-ownership) and [22.2](#222-sizing-baseline-from-the-blueprint).
@@ -3675,6 +3913,44 @@ Live acceptance tests required before production:
 ---
 
 ## 23. Observability, reliability operations, FinOps and the run model
+
+### Beginner walkthrough — operate the service, not just the dashboards
+
+#### Observability answers three different questions
+
+- **Metrics:** how much, how often, how long, how many? Examples: request rate, error ratio, p95 latency, queue lag and pod restarts.
+- **Logs:** what happened in an individual operation? Logs should be structured and carry correlation identifiers, but must not expose secrets, payment data or unnecessary personal information.
+- **Traces:** where did a request spend time across service boundaries? Trace context must propagate through HTTP and messaging paths.
+
+Metrics tell you that a service is unhealthy; logs and traces help explain why. None of these signals is useful if timestamps, service names, environment labels and trace IDs are inconsistent.
+
+#### Start with user journeys and SLOs
+
+An SLI is a measured indicator of service behavior, such as the percentage of successful checkout requests or the latency of a search request. An SLO is the target for that indicator over a defined window. An SLA is an external commitment and should not be casually equated with an internal SLO.
+
+Define SLIs from critical user journeys—login, browse, cart, checkout, payment authorization and order status—rather than starting with whichever infrastructure metrics are easiest to collect. For each SLO specify numerator, denominator, exclusions, window, target, data source and owner. An error budget is the amount of unreliability allowed by the SLO; burning it quickly should change release and operational decisions.
+
+#### Understand the telemetry path
+
+Application instrumentation emits OpenTelemetry signals. Collectors receive, batch, enrich and export telemetry to the appropriate backends: metrics to AMP, dashboards through Managed Grafana, traces to Tempo and searchable logs to OpenSearch or the approved log platform. Each hop needs capacity, authentication, retry/queue behavior, sampling policy, retention and monitoring. The collector is itself production software and needs resource limits, redundancy and alerts.
+
+The blueprint's ~12M active-series figure is a planning estimate. Cardinality grows when labels contain unbounded values such as user IDs, order IDs, raw URLs or request IDs. Keep those values in logs/traces where appropriate, not metric labels. Set cardinality budgets and test dashboards/alerts against representative traffic.
+
+#### Alerts should cause an action
+
+An alert needs a symptom, customer impact, severity, owner, runbook, notification route and expected response. Page on actionable symptoms and user-impacting conditions; use tickets or dashboards for lower-priority trends. Alerting on every pod restart creates noise and trains responders to ignore pages. Test the full route from rule evaluation through notification and acknowledgement.
+
+#### Incident response and recovery
+
+During an incident, establish an incident commander, communications lead and technical leads. Confirm impact, preserve a timeline, choose safe mitigations, communicate status and record decisions. A runbook must distinguish read-only diagnostics from mutating commands and state the approval needed for each action. After recovery, write a blameless review with contributing factors, detection gaps and tracked corrective actions.
+
+#### FinOps is part of the operating model
+
+Tagging alone does not create cost accountability. Allocate shared costs using an agreed model, track unit economics (for example, cost per order or per 1,000 checkout requests), set budgets and anomaly alerts, and review idle capacity, data transfer, NAT, logs, metrics retention and peak-event commitments. Cost reduction must not silently violate SLOs, recovery objectives or security controls.
+
+#### No-deploy exercise and evidence
+
+Use sample metric series and synthetic alert events to test SLO arithmetic, burn-rate alert expressions, routing rules and dashboard queries. Check that high-cardinality labels are rejected or normalized. Review a tabletop incident and record who owns each action. These exercises validate configuration and operational readiness artifacts; they do not prove telemetry delivery, alert latency, responder availability or actual recovery time. Those require an integrated non-production exercise and recurring game days.
 
 ### Execution sequence
 
