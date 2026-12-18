@@ -192,16 +192,28 @@ TGW domains: rt-prod (prod-apps, prod-payments, data-lake, shared-services); rt-
 
 ~~~yaml
 route_domains:
-  rt-prod:
-    attachments: [prod-apps, prod-payments, data-lake, shared-services]
+  rt-prod-apps:
+    attachments: [prod-apps]
+    default_route: network-hub-inspection
     allowed_flows:
-      - {from: prod-apps, to: shared-services, purpose: platform-control}
-      - {from: prod-apps, to: data-lake, purpose: approved-analytics-export}
-      - {from: prod-apps, to: prod-payments, purpose: payment-api-only, enforcement: [sg, firewall, app-auth]}
+      - {to: shared-services, purpose: platform-control}
+      - {to: data-lake, purpose: approved-analytics-export}
+      - {to: prod-payments, purpose: payment-api-only, enforcement: [explicit-route, firewall, security-group, app-auth]}
+  rt-prod-payments:
+    attachments: [prod-payments]
+    default_route: network-hub-inspection
+    allowed_flows:
+      - {to: approved-processor-endpoints, purpose: payment-egress}
+  rt-data:
+    attachments: [data-lake]
+    default_route: network-hub-inspection
+    allowed_flows:
+      - {from: prod-apps, purpose: approved-analytics-export}
   rt-nonprod:
-    attachments: [dev, staging, perf, shared-services]
+    attachments: [dev, staging, perf]
+    default_route: network-hub-inspection
   rt-shared:
-    attachments: [network-hub]
+    attachments: [shared-services, network-hub]
     purpose: inspection-dns-controlled-egress
 ~~~
 
@@ -1615,7 +1627,7 @@ module "eks" {
 
   enabled_log_types = ["api", "audit", "authenticator"]
 
-  cluster_encryption_config = {
+  encryption_config = {
     resources        = ["secrets"]
     provider_key_arn = var.eks_secrets_kms_key_arn
   }
@@ -1772,6 +1784,24 @@ data "aws_iam_policy_document" "orders_pod_trust" {
       type        = "Service"
       identifiers = ["pods.eks.amazonaws.com"]
     }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/eks-cluster-arn"
+      values   = [var.eks_cluster_arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/kubernetes-namespace"
+      values   = ["orders"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/kubernetes-service-account"
+      values   = ["orders"]
+    }
   }
 }
 
@@ -1802,7 +1832,7 @@ kind: ServiceAccount
 metadata:
   name: orders
   namespace: orders
-automountServiceAccountToken: true
+automountServiceAccountToken: false
 ~~~
 
 Pod template:
@@ -1854,15 +1884,16 @@ kind: EC2NodeClass
 metadata:
   name: bottlerocket
 spec:
+  amiFamily: Bottlerocket
   amiSelectorTerms:
     - id: REPLACE_WITH_APPROVED_BOTTLEROCKET_AMI_ID
   role: KarpenterNodeRole-prod-apps-use1
   subnetSelectorTerms:
     - tags:
-        karpenter.sh/discovery: prod-use1
+        karpenter.sh/discovery: prod-apps-use1
   securityGroupSelectorTerms:
     - tags:
-        karpenter.sh/discovery: prod-use1
+        karpenter.sh/discovery: prod-apps-use1
   blockDeviceMappings:
     - deviceName: /dev/xvdb
       ebs:
@@ -2711,11 +2742,19 @@ spec:
         - analysis:
             templates:
               - templateName: orders-release-health
+            args:
+              - name: canary-hash
+                valueFrom:
+                  podTemplateHashValue: Latest
         - setWeight: 25
         - pause: { duration: 10m }
         - analysis:
             templates:
               - templateName: orders-release-health
+            args:
+              - name: canary-hash
+                valueFrom:
+                  podTemplateHashValue: Latest
         - setWeight: 50
         - pause: { duration: 10m }
         - setWeight: 100
@@ -2730,6 +2769,8 @@ metadata:
   name: orders-release-health
   namespace: orders
 spec:
+  args:
+    - name: canary-hash
   metrics:
     - name: server-error-ratio
       interval: 1m
