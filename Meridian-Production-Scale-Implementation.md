@@ -5280,6 +5280,14 @@ spec:
   matchImageReferences:
     - glob: "123456789012.dkr.ecr.us-east-1.amazonaws.com/orders*"
     - glob: "123456789012.dkr.ecr.us-west-2.amazonaws.com/orders*"
+  validationConfigurations:
+    required: true
+    verifyDigest: true
+    mutateDigest: false
+  credentials:
+    allowInsecureRegistry: false
+    providers:
+      - amazon
   attestors:
     - name: ordersRelease
       cosign:
@@ -6044,7 +6052,7 @@ This is a per-pod starting point, not a fixed value for every service. Calculate
 
 **maximum application connections = replicas × pool maximum**
 
-Then model proxy multiplexing, transaction pinning, reader endpoints, background jobs, migrations and failover. A connection proxy cannot multiplex every session feature or long-running transaction. Monitor client connections, database connections, borrow latency, queue depth, connection pinning and rejected connections.
+Then model proxy multiplexing, transaction pinning, reader endpoints, background jobs, migrations and failover. A connection proxy cannot multiplex every session feature or long-running transaction. Monitor client connections, database connections, borrow latency, queue depth, connection pinning and rejected connections. For Aurora PostgreSQL, review the documented RDS Proxy pinning conditions: session-state changes such as SET can pin a client session to a database connection and reduce multiplexing. Track DatabaseConnectionsCurrentlySessionPinned and validate the actual ORM/driver behavior under load; do not assume the proxy will reduce every client connection to a small fixed backend pool.
 
 Operational controls:
 - Use writer endpoint for writes and reader endpoint only for queries safe against replica lag.
@@ -7176,19 +7184,9 @@ groups:
           summary: "Checkout 5xx rate exceeds 2%"
           runbook_url: "https://REPLACE_WITH_APPROVED_RUNBOOK"
 
-      - alert: AuroraConnectionPressure
-        expr: |
-          aws_rds_database_connections_average
-          / clamp_min(aws_rds_maximum_used_transaction_ids, 1)
-          > 0.80
-        for: 10m
-        labels:
-          severity: ticket
-          service: orders
-          tier: "0"
-          squad: commerce
-        annotations:
-          summary: "Aurora connection pressure requires investigation"
+      # Add AuroraConnectionPressure only after the CloudWatch-to-Prometheus
+      # metric mapping is defined. Alert on current client/database connections
+      # against the approved connection budget; do not divide unrelated metrics.
 
       - alert: KafkaConsumerLagGrowing
         expr: |
