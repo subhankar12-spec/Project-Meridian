@@ -2559,11 +2559,6 @@ resource "aws_ec2_transit_gateway_route_table" "data" {
   tags = { Name = "rt-data" }
 }
 
-resource "aws_ec2_transit_gateway_route_table" "network_services" {
-  transit_gateway_id = aws_ec2_transit_gateway.regional.id
-  tags = { Name = "rt-network-services" }
-}
-
 resource "aws_ec2_transit_gateway_route_table" "dev" {
   transit_gateway_id = aws_ec2_transit_gateway.regional.id
   tags = { Name = "rt-dev" }
@@ -2767,6 +2762,8 @@ Important details:
 - `propagate_to` is compared with a separately reviewed allowlist. A route cannot silently appear in a new trust zone just because someone added a string to the attachment.
 - The payments default route points to the network-hub inspection attachment. In this documented CIDR plan, network-hub owns 10.0.0.0/16. If inspection is later moved into a separate VPC, allocate its CIDR through IPAM and update the manifest; do not reuse an unapproved range.
 - The payment VPC route table must also send the relevant traffic to the TGW, and the network-hub subnet route tables must steer traffic through the correct firewall endpoint and back to the TGW. A TGW policy file cannot prove those VPC-level routes.
+
+**Do not associate one network-hub attachment with two route tables.** This example treats the currently allocated `network-hub-use1` VPC as the inspection attachment and associates it with `rt-inspection`. It therefore does not also create an `rt-network-services` association for the same VPC. If Resolver/operations services need a separate routing domain, give them a separately allocated VPC and attachment through IPAM, or document and approve the shared route-domain trade-off. The shared-services VPC is also omitted until ADR-NET-001 assigns its production/non-production CIDRs.
 
 #### E. Create validate-tgw-policy.py
 
@@ -3030,6 +3027,8 @@ For a future approved non-production integration test, compare the manifest with
 The blueprint intentionally uses two egress models:
 - prod-apps and non-prod: same-AZ NAT Gateway per AZ plus private AWS service endpoints.
 - prod-payments: centralized AWS Network Firewall in network-hub with an explicit allowlist for processor, fraud vendor and required AWS services.
+
+**Current AWS option to evaluate separately:** AWS now also supports a native Transit Gateway network-function attachment for AWS Network Firewall. This can remove the need to operate a dedicated inspection VPC and its endpoint subnet routing; the native attachment uses static TGW routes and manages appliance-mode behavior. Meridian's current blueprint and the worked example in 19.7.1 retain the dedicated network-hub inspection VPC. Do not mix the two routing models. Record a separate ADR before changing to the native attachment. See [AWS Transit Gateway Network Firewall integration](https://docs.aws.amazon.com/vpc/latest/tgw/how-transit-gateways-work.html) and [AWS deployment model guidance](https://aws.amazon.com/blogs/networking-and-content-delivery/deployment-models-for-aws-network-firewall-transit-gateway-attachment-and-multiple-vpc-endpoints/).
 
 Payment flow: payment subnet -> TGW -> inspection VPC -> Network Firewall endpoint in same AZ -> egress/NAT -> IGW. Return traffic must traverse the corresponding NAT, firewall endpoint and TGW path. Exact route tables depend on the chosen inspection topology. Preserve source identity until inspection, use AZ-local endpoints and keep both directions on the same firewall endpoint. Network Firewall does not support asymmetric routing; use TGW appliance mode for the inspection attachment and validate forward/return routes.
 
