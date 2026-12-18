@@ -294,39 +294,60 @@ remote_state {
 
 ~~~hcl
 module "eks" {
-  source = "terraform-aws-modules/eks/aws"
-  version = "20.37.1"
-  cluster_name = var.cluster_name
-  cluster_version = var.kubernetes_version
-  vpc_id = var.vpc_id
-  subnet_ids = var.private_subnet_ids
-  enable_irsa = true
-  cluster_endpoint_public_access = false
-  cluster_endpoint_private_access = true
-  authentication_mode = "API"
-  cluster_encryption_config = {
+  source  = "terraform-aws-modules/eks/aws"
+  version = "21.29.0"
+
+  name               = var.cluster_name
+  kubernetes_version = var.kubernetes_version
+  vpc_id             = var.vpc_id
+  subnet_ids         = var.private_subnet_ids
+
+  endpoint_public_access  = false
+  endpoint_private_access = true
+  authentication_mode     = "API"
+  enable_cluster_creator_admin_permissions = false
+
+  encryption_config = {
     provider_key_arn = var.eks_kms_key_arn
-    resources = ["secrets"]
+    resources        = ["secrets"]
   }
-  cluster_enabled_log_types = ["api","audit","authenticator","controllerManager","scheduler"]
-  cluster_addons = {
-    coredns = {most_recent = false}
-    kube-proxy = {most_recent = false}
-    vpc-cni = {most_recent = false}
-    eks-pod-identity-agent = {most_recent = false}
-    aws-ebs-csi-driver = {most_recent = false}
-  }
-  eks_managed_node_groups = {
-    system = {
-      name = "meridian-system"
-      instance_types = var.system_instance_types
-      capacity_type = "ON_DEMAND"
-      min_size = 3
-      max_size = 6
-      desired_size = 3
-      ami_type = "BOTTLEROCKET_x86_64"
+
+  enabled_log_types = ["api", "audit", "authenticator"]
+  addons = {
+    coredns = {
+      addon_version = var.addon_versions.coredns
+      most_recent   = false
+    }
+    kube-proxy = {
+      addon_version = var.addon_versions.kube_proxy
+      most_recent   = false
+    }
+    vpc-cni = {
+      addon_version = var.addon_versions.vpc_cni
+      most_recent   = false
+    }
+    eks-pod-identity-agent = {
+      addon_version = var.addon_versions.pod_identity_agent
+      most_recent   = false
+    }
+    aws-ebs-csi-driver = {
+      addon_version = var.addon_versions.ebs_csi
+      most_recent   = false
     }
   }
+
+  eks_managed_node_groups = {
+    system = {
+      name           = "meridian-system"
+      instance_types = var.system_instance_types
+      capacity_type  = "ON_DEMAND"
+      min_size       = 3
+      max_size       = 6
+      desired_size   = 3
+      ami_type       = "BOTTLEROCKET_x86_64"
+    }
+  }
+
   tags = var.tags
 }
 ~~~
