@@ -934,3 +934,23 @@ These are tracked as real-company adoption and implementation gates in later pha
 **Next action:** Begin Phase 1 only when the user issues the `Next` command or otherwise explicitly directs the project to proceed.
 
 The Master Progress Tracker has been updated separately. Phase 1 remains NOT STARTED.
+
+
+## Editorial consolidation and authority note (18 December 2026)
+
+This file contains a Version 1.0 working baseline followed by a Version 2.0 completion supplement. They are retained together for decision history, but they are not two independently current specifications.
+
+**Authority rule:** the Version 2.0 completion supplement and its explicit completion status supersede earlier working-baseline statements, checklists and status labels wherever they conflict. In particular, the document-level status at the top is **COMPLETED – reference-design planning baseline**. This does not mean real-company adoption approvals, implementation, load testing, security validation or production readiness are complete. The earlier “IN PROGRESS” status in the working-baseline section is historical and must not be used as the current phase status.
+
+The duplicated section numbering is a legacy of the supplement. For future edits, use a single continuous section sequence and do not create new ADRs by reusing identifiers already present in this file. Before implementation, extract each decision into the central ADR register, assign one unique ID, and record status, owner, review date, alternatives and evidence.
+
+### Requirements traceability required for implementation
+
+Maintain a traceability record for each material requirement:
+
+| Requirement ID | Requirement / NFR | Tier and owner | Architecture decision | Implementation location | Verification evidence |
+|---|---|---|---|---|---|
+| FR-* | Customer/business behaviour | Service owner | ADR reference | Repository/module/service | Automated test or acceptance evidence |
+| NFR-* | Availability, latency, scale, security, recovery or operability | Service/platform owner | ADR reference | Infrastructure/application component | Load, security, resilience or operational test |
+
+No requirement is considered production-accepted solely because it appears in this design document. Record explicit acceptance criteria, owner and evidence link. Reconcile the Tier 0 and Tier 1 latency targets before translating them into SLO alerts or canary gates.
