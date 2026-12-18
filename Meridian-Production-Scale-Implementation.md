@@ -10,7 +10,7 @@
 | Accounts | 12 explicitly named core accounts; PDF headline says about 14; plus 14 squad sandboxes. Two core accounts remain unnamed and require an ADR |
 | Regions | us-east-1 primary; us-west-2 warm standby |
 | Network | IPAM, /16 VPC per account/Region, 3 AZs, TGW segmentation, central inspection |
-| EKS | platform-hub, dev, staging, perf, prod-apps-use1/usw2, prod-pay-use1/usw2 |
+| EKS | Production: mgmt-nonprod, mgmt-prod, dev, staging, perf, prod-apps-use1/usw2, prod-pay-use1/usw2 (nine clusters); practical lab: one platform-hub |
 | Nodes | apps primary ~70 steady/up to 170; apps DR ~20; payments primary ~12; payments DR ~6 |
 | Pods | ~550 normal peak, up to 1,600 event peak; 45 services |
 | Data | Five Aurora contexts, DynamoDB global tables, Valkey, OpenSearch, MSK, S3 lake |
@@ -35,7 +35,7 @@ This is the build order. Follow it from top to bottom; do not jump straight to E
 | 2 | Human identity, workload identity and security services | [Identity and security](#4-identity-and-security), [baseline ownership](#186-baseline-ownership--what-runs-where) | Access matrix, logging, KMS and least-privilege contracts are defined |
 | 3 | Terraform/Terragrunt state and repository foundations | [Terraform state and repository](#6-terraform-state-and-repository), [static validation](#14-static-validation-only) | State isolation, locking, role boundaries and CI validation design are reviewed |
 | 4 | IPAM, VPCs, subnets, Transit Gateway, inspection and DNS | [Network foundation](#19-network-foundation--ipam-vpcs-transit-gateway-and-inspection) | CIDR, AZ, route, isolation and DNS tests pass statically |
-| 5 | EKS fleet, access, add-ons, Pod Identity, Karpenter and workload boundaries | [EKS foundation](#20-eks-foundation--cluster-fleet-identity-compute-and-operations) | Eight-cluster inventory, capacity, identity, security and upgrade contracts are reviewed |
+| 5 | EKS fleet, access, add-ons, Pod Identity, Karpenter and workload boundaries | [EKS foundation](#20-eks-foundation--cluster-fleet-identity-compute-and-operations) | Nine-cluster production inventory, capacity, identity, security and upgrade contracts are reviewed |
 | 6 | Data services, ownership, backup and restore design | [Data platform](#22-data-platform--transactional-stores-event-streaming-cache-search-lake-and-recovery) | Data ownership, encryption, recovery objectives and restore tests are specified |
 | 7 | CI supply chain: test, build, scan, sign and publish artifacts | [Application delivery](#21-application-delivery--ci-artifact-trust-gitops-and-progressive-release) | OIDC, immutable artifacts, SBOM, signature and provenance checks are defined |
 | 8 | GitOps onboarding, progressive delivery and rollback | [Application delivery](#21-application-delivery--ci-artifact-trust-gitops-and-progressive-release) | Argo boundaries, promotion rules, canary analysis and rollback tests are defined |
@@ -67,10 +67,10 @@ The numbered build sequence is the authoritative implementation order. The later
 
 ### PDF reconciliation and decisions still required
 - **Accounts:** the detailed OU table names 12 core accounts (management; three security; two infrastructure; three non-production; two production; one data-lake) plus 14 squad sandboxes. The headline says about 14 AWS accounts. Do not invent two missing accounts; record the discrepancy for an ADR.
-- **Argo CD:** the PDF describes one shared platform-hub cluster and two Argo CD hubs. This guide models two isolated installations on that cluster. If two clusters were intended, revise inventory and capacity.
+- **Argo CD:** the PDF's EKS inventory names one `platform-hub`, while its GitOps section describes two management clusters (`mgmt-nonprod` and `mgmt-prod`). This guide uses one `platform-hub` only for the practical lab and retains the two separate management clusters in the production target. Their Region and capacity remain pre-provisioning decisions.
 - **Aurora:** four non-payment clusters (orders, inventory, catalogue, identity) belong to `prod-apps`; payments has its own database in `prod-payments`. That is five contexts across two accounts, not five clusters in one account.
 - **Application nodes:** ~70 steady / up to 170 event capacity and the ~150 normal-peak reference need a workload-model reconciliation. Preserve the larger event envelope until load tests justify a change.
-- **Cluster count:** eight total: platform-hub, dev, staging, perf, two apps-region clusters and two payments-region clusters.
+- **Cluster count:** nine in the production target: two management clusters, dev, staging, perf, two apps-region clusters and two payments-region clusters. The practical lab uses one `platform-hub` instead of the two production management clusters.
 
 ## 2. Organization and account inventory
 
@@ -713,7 +713,7 @@ Use the [sequential implementation path](#how-to-follow-this-guide--sequential-i
 | 2 | Identity and security | Human/workload access matrix, OIDC/Pod Identity contracts, logging/KMS checks |
 | 3 | Terraform foundation | Isolated state per layer, locking/recovery design, pinned toolchain and static checks |
 | 4 | IPAM, VPC, TGW, inspection and DNS | Non-overlap, AZ mapping, route matrix, payment isolation and negative reachability tests |
-| 5 | EKS fleet | Eight-cluster inventory, private API, add-on pins, node pools, admission, quotas and upgrade plan |
+| 5 | EKS fleet | Nine-cluster production inventory, private API, add-on pins, node pools, admission, quotas and upgrade plan |
 | 6 | Data platform and recovery design | Five Aurora contexts, DynamoDB, Valkey, MSK, OpenSearch, S3, encryption and restore contracts |
 | 7 | CI and artifact supply chain | OIDC, pinned actions, tests, SBOM, scan, signature and provenance verification |
 | 8 | GitOps and progressive delivery | Two hubs, AppProjects, ApplicationSets, promotion, canary analysis and rollback tests |
@@ -3604,9 +3604,9 @@ Kubernetes is the system that schedules and manages containers. Amazon EKS opera
 
 EKS does not automatically make workloads secure or highly available. The platform team must define access, network policies, pod security, capacity, observability and recovery.
 
-#### Why Meridian has eight clusters
+#### Why Meridian has nine production clusters
 
-The fleet separates platform management, non-production stages, performance testing, production applications and production payments across two Regions. This is an intentional blast-radius and operational boundary. Do not reduce it to one local cluster just because the no-deploy exercise cannot create eight real clusters.
+The production fleet separates non-production and production management planes, non-production stages, performance testing, production applications and production payments across two Regions. This is an intentional blast-radius and operational boundary. It contains two management clusters plus seven workload clusters. The practical lab substitutes one small `platform-hub` for the two production management clusters; it is not the production topology.
 
 Each cluster needs an inventory record: account, Region, environment, purpose, Kubernetes version, endpoint mode, encryption key, subnet IDs, node pools, add-ons, identity owners, upgrade window, backup/recovery expectation and cost owner.
 
@@ -3643,7 +3643,7 @@ Render and schema-validate the manifests against the pinned Kubernetes and CRD v
 
 ### Execution sequence
 
-1. Confirm the eight-cluster fleet, account placement and owners in [20.1](#201-cluster-fleet-and-ownership).
+1. Confirm the nine-cluster production fleet, account placement and owners in [20.1](#201-cluster-fleet-and-ownership).
 2. Pin supported Kubernetes and add-on versions in [20.2](#202-version-and-release-policy).
 3. Configure the private control plane, encryption and access entries in [20.3](#203-cluster-control-plane--private-api-encryption-and-access-entries).
 4. Add and pin core EKS add-ons in [20.4](#204-eks-add-ons-and-vpc-cni).
@@ -3655,13 +3655,14 @@ Render and schema-validate the manifests against the pinned Kubernetes and CRD v
 10. Stop at the [increment 3 completion gate](#2013-increment-3-completion-gate).
 
 
-**Scope:** implement the eight-cluster EKS fleet from the blueprint. This section documents the cluster baseline and representative Terraform/Kubernetes configuration. It is not a request to create clusters. No AWS resources or Kubernetes objects are deployed.
+**Scope:** document the nine-cluster production EKS target, with a separate one-hub practical-lab variant. This section documents the cluster baseline and representative Terraform/Kubernetes configuration. It is not a request to create clusters. No AWS resources or Kubernetes objects are deployed.
 
 ### 20.1 Cluster fleet and ownership
 
 | Cluster | Account | Region | Purpose | Capacity intent |
 |---|---|---|---|---|
-| platform-hub | shared-services | us-east-1 | Two isolated Argo CD hub installations and shared platform controllers | Small, stable, on-demand |
+| mgmt-nonprod | shared-services | TBD before provisioning | Non-production Argo CD management for dev, staging and perf | Size after controller-load and recovery testing |
+| mgmt-prod | shared-services | TBD before provisioning | Production Argo CD management for all four production workload clusters | Size after controller-load and recovery testing |
 | dev | dev | us-east-1 | Developer integration | Elastic, cost-controlled |
 | staging | staging | us-east-1 | Release rehearsal and production-like validation | Production-compatible, smaller |
 | perf | perf | us-east-1 | Load, soak and capacity tests | Dedicated, scheduled |
@@ -3670,7 +3671,7 @@ Render and schema-validate the manifests against the pinned Kubernetes and CRD v
 | prod-pay-use1 | prod-payments | us-east-1 | Payment, wallet and refund services | ~12 nodes |
 | prod-pay-usw2 | prod-payments | us-west-2 | Payment DR | ~6 nodes |
 
-The eight-cluster count and node estimates are planning inputs, not measured capacity. Standardize cluster suffixes in the machine-readable inventory before generating resources. Validate the numbers with workload requests, pod density, load tests and actual instance limits.
+The nine-cluster production count and workload-node estimates are planning inputs, not measured capacity. The two management-cluster Regions and node capacities are intentionally unresolved until approved. Standardize cluster suffixes in the machine-readable inventory before generating resources. Validate workload nodes with requests, pod density, load tests and actual instance limits; size management nodes against Argo CD reconciliation, repository volume, API rate limits and recovery requirements.
 
 **Ownership boundaries**
 
@@ -3696,7 +3697,7 @@ Rules:
 
 ### 20.3 Cluster control plane — private API, encryption and access entries
 
-The Kubernetes API endpoint is private-only. Humans, GitHub Actions deployment roles and Argo CD reach it through the approved network path (VPN/Direct Connect/TGW or platform-hub connectivity). Do not enable a public endpoint as a convenience for a laptop or hosted CI runner.
+The Kubernetes API endpoint is private-only. Humans, GitHub Actions deployment roles and Argo CD reach it through the approved network path (VPN/Direct Connect/TGW or approved management-cluster connectivity). Do not enable a public endpoint as a convenience for a laptop or hosted CI runner.
 
 Private endpoint prerequisites:
 - VPC DNS support and hostnames enabled.
@@ -4218,7 +4219,7 @@ Install CRDs before controllers; controllers before custom resources; policy aud
 2. Upgrade dev; run API compatibility, deployment and policy tests.
 3. Upgrade staging; run end-to-end release and rollback tests.
 4. Upgrade perf; execute representative peak load, soak, autoscaling, PDB and interruption tests.
-5. Upgrade platform-hub in a controlled window; preserve Argo access and recovery path.
+5. Upgrade each management hub in a controlled window; preserve Argo access and recovery path.
 6. Upgrade prod-apps DR and prod-payments DR first, validate warm-standby readiness, then primary production clusters in controlled waves.
 7. Update managed add-ons and Karpenter in the order required by the compatibility matrix.
 8. Roll Karpenter nodes with pinned AMI and disruption budgets; ensure replacement capacity exists before voluntary termination.
@@ -4263,7 +4264,7 @@ Never paste secret values, projected tokens, kubeconfig credentials or unredacte
 Static checks run in CI without AWS credentials:
 - Terraform fmt, validate and provider/module lockfile verification.
 - Terraform plan is not run against live state in this documentation-only increment.
-- Parse the cluster inventory and assert exactly eight clusters with expected account/Region mapping.
+- Parse the production cluster inventory and assert exactly nine clusters with expected account/Region mapping; validate management-cluster Regions are explicitly approved.
 - Assert prod-apps and payments are separate accounts and clusters in both Regions.
 - Assert public EKS API endpoint access is disabled for every cluster.
 - Assert API authentication mode is API and creator-admin permissions are disabled.
@@ -4300,7 +4301,7 @@ Static checks run in CI without AWS credentials:
 
 ### 20.13 Increment 3 completion gate
 
-- Eight-cluster inventory and account/Region mapping approved.
+- Nine-cluster production inventory and account/Region mapping approved; management-cluster Regions and capacity approved.
 - Supported Kubernetes minor and exact compatibility matrix committed.
 - Terraform module/provider versions pinned and schema-validated.
 - Private endpoint routing and access-entry authorization tested.
@@ -4645,12 +4646,12 @@ Promotion is monotonic: an environment cannot advance to a digest that has not p
 
 ### 21.8 Argo CD hub topology and cluster registration
 
-**Blueprint reconciliation:** the PDF describes two hubs (argocd-nonprod and argocd-prod) and names separate management clusters. The eight-cluster inventory currently contains one platform-hub cluster. This implementation keeps eight clusters by running two isolated Argo CD installations on platform-hub as an ADR. This is not identical to the PDF's two-management-cluster topology. If independent hub failure domains are required, add two management clusters and revise cluster count, capacity, networking and cost before implementation.
+**Production topology decision:** retain the two separate management clusters described in the PDF's GitOps section: `mgmt-nonprod` hosts `argocd-nonprod`; `mgmt-prod` hosts `argocd-prod`. The production fleet is therefore nine clusters (two management plus seven workload clusters). The single `platform-hub` is the practical-lab alternative only. The PDF's EKS inventory does not name both management clusters, so their Regions, node capacity, network placement, IAM, backup/rebuild design and cost must be approved before provisioning. Do not represent two Argo CD installations on one cluster as independent failure domains.
 
 | Installation | Hosting | Managed spokes | Separation |
 |---|---|---|---|
-| argocd-nonprod | Dedicated isolated installation on platform-hub | dev, staging, perf | Nonprod repo credentials, RBAC and spoke role |
-| argocd-prod | Separate isolated installation on platform-hub | prod-apps-use1/usw2, prod-pay-use1/usw2 | Prod-only credentials, RBAC and spoke role |
+| argocd-nonprod | `mgmt-nonprod` management cluster | dev, staging, perf | Nonprod repo credentials, RBAC and spoke role |
+| argocd-prod | `mgmt-prod` management cluster | prod-apps-use1/usw2, prod-pay-use1/usw2 | Prod-only credentials, RBAC and spoke role |
 
 Two installations on one Kubernetes cluster do not provide host-cluster failure isolation. Back up both configurations and test rebuilding the hub from Terraform bootstrap plus Git. Keep an approved emergency deployment path.
 
@@ -5029,7 +5030,7 @@ Static CI checks (no AWS credentials or cluster access):
 - Validate Dockerfiles for approved base digests, non-root user and multi-stage build.
 - Validate SBOM/provenance outputs and signature-verification fixtures.
 - Validate promotion modifies only intended service/environment file.
-- Validate ApplicationSet output names/selectors against eight-cluster inventory.
+- Validate ApplicationSet output names/selectors against the nine-cluster production inventory.
 - Validate AppProject source/destination/resource allowlists and reject service cluster-scoped resources.
 - Validate prod, payments and nonprod selectors are mutually exclusive.
 - Validate production pruning safeguards, sync-wave order and single object ownership.
@@ -6273,7 +6274,7 @@ The uploaded blueprint itself contains multiple versions/figures. Do not silentl
 | Topic | Conflicting source statements | Treatment |
 |---|---|---|
 | Account count | Headline says about 14 accounts; detailed account/OU tables imply a different count when all management, security, log, network, shared, data, payment, workload and sandbox accounts are counted | Keep the account manifest as an ADR; obtain an approved final account list before vending |
-| Argo management topology | Summary says a management cluster; detailed diagrams describe hub-and-spoke and multiple operational contexts | Keep the current topology decision explicit; two Argo instances on one cluster are not independent failure domains |
+| Argo management topology | Summary says a management cluster; detailed diagrams describe hub-and-spoke and multiple operational contexts | Keep the current topology decision explicit; the production target uses separate `mgmt-nonprod` and `mgmt-prod` clusters; the practical lab's single `platform-hub` is not an independent production failure-domain design |
 | Aurora cluster count | Overview references four contexts in some places; detailed data section enumerates five including payments | Retain five bounded contexts until data owners approve consolidation |
 | EKS version | Blueprint uses Kubernetes 1.34; AWS support lifecycle has moved beyond that as a standard-support choice | Re-check AWS lifecycle and add-on compatibility at implementation time |
 | Black Friday incremental cost | Copies of the blueprint show USD 25k–35k and USD 60k–80k estimates | Treat as unresolved scenarios; produce current pricing model with Region, duration, storage, transfer and service assumptions |
