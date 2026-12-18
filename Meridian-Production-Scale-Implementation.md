@@ -2,6 +2,39 @@
 
 > No-deploy implementation reference for the complete Production AWS Platform Blueprint. This is not a Kind demo or a single-service lab. It preserves the 10M-user scale, multi-account organization, two Regions, isolated payments boundary, EKS fleet, data platform, delivery hubs, observability and warm-standby DR. Configuration examples use placeholders. No AWS resources are created.
 
+## Guide navigation
+
+This guide has two complementary layers:
+
+- **Sections 1–17 — understand the target:** architecture, ownership, design decisions, concepts and the first technical review. Read these to understand *what* Meridian is and *why* it is designed this way.
+- **Sections 18–25 — build the platform in a controlled sequence:** concrete implementation increments, configuration patterns, tests, operational controls and technical corrections. These sections are the working reference; they do not authorize AWS deployment.
+- **Section 26 — follow one service end to end:** a worked `orders` service example connecting source code, container build, ECR, GitOps, EKS, traffic, data, telemetry and rollback.
+
+### Start here
+
+| If you want to… | Start with |
+|---|---|
+| Understand the whole platform | Sections 1–4, then 7–13 |
+| Learn Terraform without losing the big picture | Sections 6.1–6.4, then 18–19 |
+| Understand how the EKS clusters fit together | Sections 7, 20 and 21 |
+| Follow a real service delivery path | Section 26, then Sections 20–23 |
+| Understand operations and failure handling | Sections 12, 14–16 and 23–25 |
+
+### Key implementation sections
+
+- [Sequential implementation path](#how-to-follow-this-guide--sequential-implementation-path)
+- [Terraform state and repository](#6-terraform-state-and-repository)
+- [Implementation increments](#18-implementation-increment-1--organizations-control-tower-aft-and-account-baseline)
+- [Network foundation](#19-network-foundation--ipam-vpcs-transit-gateway-and-inspection)
+- [EKS foundation](#20-eks-foundation--cluster-fleet-identity-compute-and-operations)
+- [Application delivery](#21-application-delivery--ci-artifact-trust-gitops-and-progressive-release)
+- [Operations and observability](#23-observability-reliability-operations-finops-and-the-run-model)
+- [End-to-end orders service walkthrough](#26-end-to-end-orders-service--from-source-commit-to-observed-production)
+
+> **How to read code:** every example is labelled as a complete illustrative file, a partial pattern, or a decision template. A complete illustrative file is internally coherent for teaching, but still requires version/schema validation and environment-specific values before use. Never infer that a code block has been executed just because it appears complete.
+
+---
+
 ## 1. Scale contract
 
 | Dimension | Blueprint target |
@@ -324,6 +357,412 @@ remote_state {
   }
 }
 ~~~
+
+### 6.1 Understand Terraform state before building the backend
+
+Terraform configuration describes the infrastructure you want. Terraform **state** records the relationship between that configuration and the real AWS objects Terraform manages.
+
+For example, a VPC resource in HCL is a desired declaration. After a successful apply, Terraform records the VPC ID in state so that a later plan can compare the declaration with the object it manages. State is therefore operationally sensitive: it can contain resource identifiers and, depending on providers and resources, secret values.
+
+The remote backend solves four problems:
+
+1. **Shared access:** engineers and CI use the same authoritative state rather than separate laptop copies.
+2. **Concurrency control:** a lock prevents two applies from changing the same state at the same time.
+3. **Recovery:** S3 object versioning allows recovery from an accidental state overwrite or deletion.
+4. **Protection:** KMS encryption, restrictive bucket policy and separate IAM roles reduce exposure.
+
+State is not a backup of the whole AWS environment. It is Terraform's record of managed resources. Back up the state bucket, protect the configuration repository, and document how to recover both.
+
+### 6.2 Bootstrap the state platform first
+
+A backend cannot create itself on its first use. Terraform needs the S3 bucket and KMS key to exist before it can store state remotely. This is called a **bootstrap dependency**.
+
+For Meridian, place the state platform in a dedicated state-management account (the final account name/ownership is an architecture decision because the source blueprint does not explicitly name a separate Terraform state account). Do not quietly assume that `shared-services` or `meridian-management` is approved for this purpose. Record the selected account, administrators, recovery owners and billing owner in an ADR before provisioning.
+
+The bootstrap is a small, separately protected stack:
+
+1. A designated bootstrap operator authenticates through IAM Identity Center and assumes a short-lived bootstrap role.
+2. The operator creates the KMS key and S3 bucket using a reviewed bootstrap configuration or an approved one-time process.
+3. The bucket has versioning, encryption, public-access blocks, TLS-only access and restricted bucket/key policies.
+4. The bootstrap state is stored separately and protected; do not put the state-platform state in the bucket it is creating.
+5. A state-administrator role can administer the backend. Workload execution roles can access only their assigned state prefixes and the required KMS key operations.
+6. A test role proves that it can read/write/lock only its own state and cannot read another account's state.
+
+**Important:** this is a design and code example, not an instruction to create an AWS bucket in this no-deploy repository. The account choice, key policy, role ARNs, organization conditions and retention must be reviewed before use.
+
+#### Bootstrap dependency diagram
+
+```mermaid
+flowchart TD
+  A[Approved state-account decision] --> B[Bootstrap identity and role]
+  B --> C[KMS key and key policy]
+  B --> D[S3 bucket and bucket policy]
+  C --> E[Backend access test]
+  D --> E
+  E --> F[Workload Terraform backend]
+  F --> G[00-baseline state]
+  G --> H[10-network state]
+  H --> I[20-EKS and later states]
+```
+
+#### Example bootstrap resources
+
+**File: `bootstrap/state-platform/main.tf` — partial bootstrap pattern.** This is deliberately not a complete apply-ready module: the `state_key` policy document and exact role-specific S3/KMS allow statements are omitted and must be implemented from the approved account/identity design. Terraform validation will fail until those referenced policy documents are added.
+
+```hcl
+terraform {
+  required_version = ">= 1.11.0, < 2.0.0"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      # Pin the exact tested provider in the committed lock file.
+      version = ">= 6.59, < 7.0"
+    }
+  }
+}
+
+provider "aws" {
+  region = var.state_region
+}
+
+resource "aws_kms_key" "terraform_state" {
+  description             = "Encrypt Meridian Terraform state"
+  enable_key_rotation     = true
+  deletion_window_in_days = 30
+
+  # The key policy must name the approved state administrators and
+  # workload execution roles. Never use an unrestricted principal.
+  policy = data.aws_iam_policy_document.state_key.json
+
+  tags = var.tags
+}
+
+resource "aws_kms_alias" "terraform_state" {
+  name          = "alias/meridian-terraform-state"
+  target_key_id = aws_kms_key.terraform_state.key_id
+}
+
+resource "aws_s3_bucket" "terraform_state" {
+  bucket = var.state_bucket_name
+
+  # Retain the bucket during ordinary Terraform destroy operations.
+  lifecycle {
+    prevent_destroy = true
+  }
+
+  tags = var.tags
+}
+
+resource "aws_s3_bucket_versioning" "terraform_state" {
+  bucket = aws_s3_bucket.terraform_state.id
+
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "terraform_state" {
+  bucket = aws_s3_bucket.terraform_state.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm     = "aws:kms"
+      kms_master_key_id = aws_kms_key.terraform_state.arn
+    }
+    bucket_key_enabled = true
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "terraform_state" {
+  bucket                  = aws_s3_bucket.terraform_state.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_ownership_controls" "terraform_state" {
+  bucket = aws_s3_bucket.terraform_state.id
+
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+
+data "aws_iam_policy_document" "state_bucket" {
+  statement {
+    sid     = "DenyInsecureTransport"
+    effect  = "Deny"
+    actions = ["s3:*"]
+    resources = [
+      aws_s3_bucket.terraform_state.arn,
+      "${aws_s3_bucket.terraform_state.arn}/*"
+    ]
+
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+
+  # Add separate Allow statements for exact state execution roles,
+  # constrained to the approved state prefixes. Do not grant "*".
+}
+
+resource "aws_s3_bucket_policy" "terraform_state" {
+  bucket = aws_s3_bucket.terraform_state.id
+  policy = data.aws_iam_policy_document.state_bucket.json
+}
+```
+
+The example intentionally leaves the key policy document and state-role allow statements as inputs to the approved identity design rather than inventing account IDs or granting broad access. A bucket with only the deny-insecure-transport statement is not yet usable by Terraform; the allow statements are a required implementation task.
+
+#### Bootstrap variables
+
+**File: `bootstrap/state-platform/variables.tf`**
+
+```hcl
+variable "state_region" {
+  description = "Region that owns the state bucket."
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "state_bucket_name" {
+  description = "Globally unique, approved state bucket name."
+  type        = string
+}
+
+variable "tags" {
+  description = "Mandatory ownership and cost-allocation tags."
+  type        = map(string)
+}
+```
+
+Do not put AWS account IDs, credentials or secret values in this file. Use approved non-secret configuration and short-lived role assumption.
+
+### 6.3 Configure a workload stack to use remote state
+
+Once the backend exists and access tests pass, a workload stack can use it. Each account, Region and layer receives a unique key. That separation limits the blast radius: an EKS state operation must not lock or overwrite the network state.
+
+**File: `infra-live/prod-apps/us-east-1/20-eks/terragrunt.hcl` — complete illustrative backend block.**
+
+```hcl
+remote_state {
+  backend = "s3"
+
+  config = {
+    bucket       = "APPROVED_STATE_BUCKET"
+    key          = "prod-apps/us-east-1/20-eks/terraform.tfstate"
+    region       = "us-east-1"
+    encrypt      = true
+    kms_key_id   = "APPROVED_STATE_KMS_KEY_ARN"
+    use_lockfile = true
+  }
+}
+```
+
+The root Terragrunt configuration should generate the Terraform backend consistently. Do not define one bucket/key in a root file and a different one in a child stack. Before using this pattern, validate the pinned Terragrunt version's supported remote-state attributes and generated backend behavior.
+
+#### What happens during a plan
+
+1. Terraform reads the backend configuration.
+2. It obtains temporary AWS credentials through the approved role chain.
+3. It reads the state object from the exact S3 key.
+4. It acquires the S3 lock file when an operation requires a lock.
+5. It refreshes managed-resource information and calculates a proposed change.
+6. A plan is reviewed and saved as a protected artifact; it is not automatically applied.
+7. An approved apply job reacquires the lock, verifies the intended state/workspace and executes the change.
+8. Terraform writes the updated state and releases the lock.
+
+A plan can contain sensitive values. Store it as a restricted CI artifact with a short retention period; never publish it in a public PR comment or commit it to Git.
+
+#### Backend access and locking tests
+
+| Test | How to test in a controlled environment | Expected result |
+|---|---|---|
+| Authorized read | Assume the exact stack execution role and read its state key | Access succeeds |
+| Unauthorized prefix | Attempt to read another account or layer's key | Access denied |
+| KMS boundary | Attempt decrypt with an unapproved role | Access denied |
+| Lock contention | Start two test operations against the same disposable state | One obtains the lock; the other waits or fails safely |
+| Version recovery | In a disposable stack, write a known test state version and restore a prior version | State is recoverable and Terraform can read it |
+| Bucket deletion guard | Review plan for bucket deletion | Plan is blocked by lifecycle/policy and requires an explicit recovery procedure |
+
+Do not test state recovery by editing a production state object. Use a disposable test key and record the exact state version ID, operator, time and recovery result.
+
+#### Safe local/static commands
+
+These commands are for a checked-out implementation with the approved Terraform/Terragrunt versions. The first group does not contact AWS:
+
+```bash
+terraform fmt -check -recursive
+terraform init -backend=false
+terraform validate
+terragrunt hclfmt --check
+```
+
+Expected results: formatting reports no changes; Terraform initializes providers/modules without configuring the remote backend; validation reports `Success! The configuration is valid.`; Terragrunt reports no formatting changes. Exact output varies by version. Do not run `terraform plan` with a live backend or `apply` in this project exercise.
+
+### 6.4 Separate regional infrastructure from global edge resources
+
+The existing regional tree is useful for VPC, EKS, regional ALBs, regional ACM certificates and regional data stores. It is not a good ownership model for global CloudFront resources. CloudFront distributions are global, while CloudFront-scope WAF and viewer certificates have specific `us-east-1` provider requirements.
+
+Use two layers with explicit interfaces:
+
+- **Regional origin layer:** internal ALB, listener, target groups, ingress/controller configuration, origin security group, regional ACM certificate, access logs and health checks. It is deployed and owned in the workload account/Region.
+- **Global edge layer:** CloudFront distribution, CloudFront-scope WAF, viewer certificate in `us-east-1`, global cache/origin policies, DNS aliases and global edge logging configuration. Give it a dedicated state and owner.
+- **Payments:** keep the payments origin and its security boundary in the payments account. A shared/global edge design must not silently move payment traffic through an apps-account ALB. Cross-account origin access requires a reviewed architecture/security decision.
+
+Recommended repository adjustment:
+
+```text
+infra-live/
+  prod-apps/
+    us-east-1/
+      10-network/
+      20-eks/
+      30-eks-addons/
+      50-regional-origin/
+    us-west-2/
+      10-network/
+      20-eks/
+      30-eks-addons/
+      50-regional-origin/
+  global-edge/
+    us-east-1/
+      00-cloudfront-waf/
+      10-distributions/
+      20-dns-routing/
+  prod-payments/
+    us-east-1/
+      50-regional-origin/
+    us-west-2/
+      50-regional-origin/
+  payments-edge/
+    us-east-1/
+      00-cloudfront-waf/
+      10-distributions/
+      20-dns-routing/
+```
+
+This is a recommended logical layout, not a decision that all global resources must be in one account. The account owner, DNS hosted-zone owner, WAF owner, CloudFront distribution owner, payments routing and cross-account permissions must be decided together. Each state should consume reviewed outputs (for example, ALB DNS name/ARN and certificate ARN) rather than reading another stack's state with broad permissions.
+
+### 6.5 Management-cluster network integration
+
+The two production Argo CD management clusters (`mgmt-nonprod` and `mgmt-prod`) need a real, explicit network path to the private Kubernetes API endpoints of the clusters they manage. Saying "Argo CD manages the spokes" is not enough: Argo must resolve each private endpoint, route to it and be authorized by the target EKS cluster.
+
+**Target ownership model**
+
+| Source | Destination | Permitted purpose | Must not be permitted |
+|---|---|---|---|
+| mgmt-nonprod VPC | dev, staging and perf private EKS APIs | Argo CD reconciliation and approved health checks | Any prod or payments API |
+| mgmt-prod VPC | prod-apps-use1 and prod-apps-usw2 private EKS APIs | Production apps GitOps | Nonprod or payments API |
+| mgmt-prod VPC | prod-pay-use1 and prod-pay-usw2 private EKS APIs | Payments GitOps only if explicitly approved by payments security owner | General shared-services access to payment data plane |
+| Human admin path | Approved cluster APIs | JIT administrative access through VPN/Direct Connect and approved identity | Public API endpoint as a convenience |
+
+The management VPCs should receive non-overlapping CIDRs from the same IPAM governance process as workload VPCs. Each VPC uses the approved three-AZ subnet plan. Attachments connect to the network-hub TGW; the management source route table and destination TGW route table must both contain the intended path. TGW route propagation alone does not prove that the VPC subnet route table has a route.
+
+**Connectivity checklist**
+
+1. Allocate the management VPC CIDR through IPAM and reserve subnet ranges for the EKS control-plane ENIs and worker nodes.
+2. Create private subnets and the VPC/TGW attachment in the approved account and Region.
+3. Associate the attachment with the correct TGW route table; do not use a shared route table that can reach unrelated environments.
+4. Add only the destination CIDRs needed for the intended cluster APIs. Keep payments in a separate route domain and add explicit inspection policy where required by the network ADR.
+5. Add return routes. Confirm that both forward and return traffic use the intended inspection path; avoid asymmetric routing through stateful firewalls.
+6. Configure VPC DNS support/hostnames and the required Route 53 Resolver forwarding/association so the private EKS endpoint hostname resolves from the management cluster VPC.
+7. Restrict management-cluster egress and destination security-group ingress to the approved source CIDRs/security groups and required Kubernetes API port. Do not open the API to all RFC1918 ranges.
+8. Register the management role in the target cluster using EKS access entries and least-privilege Kubernetes RBAC. Network reachability is not authorization.
+9. Test positive access to each intended spoke and negative access to every forbidden environment.
+10. Record route-table IDs, security-group rules, resolver associations, EKS access-entry principals and test evidence in the cluster inventory.
+
+**Mental model:** four independent gates must all pass: DNS resolution, IP routing, security-group/firewall permission, and EKS/IAM authorization. A failure at any gate prevents Argo CD from managing that cluster.
+
+**Example route intent (illustrative only)**
+
+```text
+mgmt-nonprod VPC route table
+  dev VPC CIDR       -> TGW
+  staging VPC CIDR   -> TGW
+  perf VPC CIDR      -> TGW
+  default route      -> approved egress path (not workload VPCs)
+
+network-hub TGW route table for nonprod management
+  dev attachment     -> dev VPC
+  staging attachment -> staging VPC
+  perf attachment    -> perf VPC
+  no prod/payments propagation
+
+mgmt-prod VPC route table
+  prod-apps-use1 CIDR -> TGW
+  prod-apps-usw2 CIDR -> TGW
+  payment API routes  -> separate approved payment route table only
+
+network-hub TGW route table for prod management
+  prod-apps attachments -> prod-apps VPCs
+  payment attachments   -> only if payments ADR approves
+  no dev/staging/perf propagation
+```
+
+This is route intent, not literal Terraform route resources. Use the machine-readable TGW policy and route-table model in the network section as the source of truth. Do not create broad summary routes such as `10.0.0.0/8 -> TGW`.
+
+**Validation contract**
+
+| Test | Expected result |
+|---|---|
+| CIDR overlap check | No management/workload/inspection VPC overlap |
+| DNS from mgmt-nonprod | Private endpoint names resolve for dev/staging/perf only |
+| DNS from mgmt-prod | Private endpoint names resolve for approved prod spokes only |
+| TCP/API reachability | Required endpoint port reachable for intended spokes |
+| Forbidden route | Nonprod cannot route to prod; payments isolation remains intact |
+| Security group | Only approved management source can reach API endpoint |
+| EKS access entry | Argo role can perform only required Kubernetes actions |
+| Negative identity test | Unregistered role is denied even from a reachable network |
+| Failure test | Removing a required route or resolver association causes a clear unhealthy cluster connection, not an unnoticed partial sync |
+
+Use Reachability Analyzer, route-table inspection, Resolver query logging and controlled connection tests in a non-production account when deployment is eventually approved. Static route-manifest tests do not prove packet flow.
+
+### 6.6 File-to-code implementation map
+
+The guide contains many code examples. Before copying one, identify its intended destination and how complete it is. Use this convention:
+
+| Label | Meaning | What you must do before use |
+|---|---|---|
+| **Complete illustrative file** | A whole teaching file with the key structure present | Add environment values, pin dependencies and run format/schema/tests |
+| **Partial pattern** | Only the important resource, function or policy is shown | Add omitted providers, variables, permissions, dependencies and tests |
+| **Decision template** | Shows choices or route/ownership intent, not deployable resources | Obtain an ADR and translate the decision into reviewed code |
+| **Command example** | Shows a command and its expected purpose | Confirm tool version, account context and whether it is read-only |
+| **Unvalidated** | Not executed against the declared toolchain/schema | Keep it out of production until the named validation succeeds |
+
+Use the following repository map as the default destination convention. If a later section names a different path, follow the later section and update this map in the same PR.
+
+| Artifact/code area | Suggested file path | Dependencies | Validation |
+|---|---|---|---|
+| Account manifest | `architecture/accounts.yaml` | Approved account/OU ADR | YAML parse, uniqueness and required-field tests |
+| AFT requests | `aft-account-request/` | Control Tower/AFT baseline | AFT-specific validation and disposable account-request test |
+| State bootstrap | `bootstrap/state-platform/*.tf` | State-account ADR, KMS/IAM design | fmt, validate, IAM policy tests; isolated backend test later |
+| Terragrunt live stacks | `infra-live/<account>/<region>/<layer>/terragrunt.hcl` | Backend and role access | hclfmt, dependency mock tests, plan review in approved environment |
+| Reusable Terraform | `infra-modules/<component>/` | Provider/module lock | fmt, validate, TFLint, Checkov/Trivy, unit/policy tests |
+| Network route policy | `architecture/network/tgw-policy.json` | IPAM and route ADR | JSON parse, CIDR overlap and positive/negative route tests |
+| EKS cluster inventory | `architecture/eks/clusters.yaml` | Account, Region and capacity approvals | Schema and nine-cluster invariant tests |
+| EKS add-ons and node pools | `infra-modules/eks-addons/` | EKS version and IAM contracts | Terraform validation and CRD/schema checks |
+| Container source | `services/orders/` | Service API/data contract | Unit tests, lint, dependency scan |
+| Container image | `services/orders/Dockerfile` | Pinned base image | Docker build, image scan and SBOM |
+| Helm chart | `charts/orders/` | Kubernetes/Helm version pins | helm lint and helm template |
+| GitOps desired state | `platform-gitops/apps/orders/` | ECR digest, cluster registration | YAML parse, Argo diff/sync test |
+| CI workflow | `services/orders/.github/workflows/ci.yaml` | OIDC/ECR roles and pinned actions | actionlint, workflow policy and CI test |
+| Observability | `platform-gitops/observability/orders/` | AMP/OTel/Prometheus labels | PromQL tests, dashboard JSON validation and alert tests |
+| Tests and policy | `tests/{terraform,policy,architecture,application}/` | All preceding contracts | CI; retain output and commit SHA |
+
+The table is a suggested implementation layout, not a claim that these directories currently exist in the documentation repository. The current repository is a documentation wiki; do not tell a beginner to run a command in a directory that has not actually been created.
+
+---
 
 ## 7. EKS fleet
 
@@ -770,7 +1209,7 @@ Pin providers, modules, Helm charts, base-image digests and GitHub Actions full 
 - [Terraform AWS Aurora module 9.13.0](https://registry.terraform.io/modules/terraform-aws-modules/rds-aurora/aws/9.13.0)
 - [HashiCorp S3 backend](https://developer.hashicorp.com/terraform/language/backend/s3) and [AWS backend guidance](https://docs.aws.amazon.com/prescriptive-guidance/latest/terraform-aws-provider-best-practices/backend.html)
 
-**Status:** corrected implementation reference only; not a deployable infrastructure repository or proof of production readiness. The next code-bearing increment should be the organization/AFT control plane and 00-baseline/10-network layers, with static tests and mocked policy/plan checks only.
+**Status (historical snapshot):** this section records the findings and validation boundary at the time of that audit. It is not the current implementation roadmap. Sections 18–26 now contain later implementation increments and beginner walkthrough material. The guide remains a no-deploy documentation reference; no production readiness or AWS integration is implied.
 
 ## 18. Implementation increment 1 — Organizations, Control Tower, AFT and account baseline
 
@@ -3807,6 +4246,188 @@ The module interface and provider schema must be checked against the exact lockf
 
 The example's SRE cluster-admin association is a platform role, not a standing human permission set. Human access should be just-in-time and least-privilege. Developer access is view-only and namespace-scoped; do not grant developers cluster-admin. Use custom Kubernetes RBAC groups when AWS-managed access policies are too broad.
 
+### 20.3.1 Build one EKS cluster in dependency order
+
+The Terraform module in 20.3 describes the shape of a cluster. This subsection explains how the pieces depend on one another. Use `prod-apps-use1` as the example target, but do not create it: the same pattern is reviewed separately for every cluster in the fleet. The account, Region, VPC, subnets, KMS key and IAM roles must come from approved earlier implementation increments—not from values guessed while writing the cluster stack.
+
+#### Before Terraform is allowed to manage the cluster
+
+The cluster stack has prerequisites in other parts of the platform. Treat each as a separately reviewed contract.
+
+| Dependency | What must already exist | Evidence to collect |
+|---|---|---|
+| Account baseline | Correct AWS account, OU, guardrails, execution role, CloudTrail/Config and required service quotas | Account ID/OU/owner record; baseline readiness report |
+| Region | Region enabled and approved for this workload | Approved Region inventory |
+| Network | VPC, private subnets in three AZs, route tables, DNS support, cluster/node security-group design and required VPC endpoints | CIDR/subnet map; route and endpoint review; free-IP capacity |
+| Encryption | Customer-managed KMS key for Kubernetes secret encryption, with key policy and rotation/ownership approved | Key ARN, policy review and key-owner record |
+| IAM | EKS cluster role, managed-node role and narrowly scoped operator/automation roles | Trust-policy review and IAM Access Analyzer findings |
+| State | Remote Terraform backend, encryption, locking and isolated state key for this cluster | Backend initialization evidence and state-access negative test |
+| Version matrix | Supported Kubernetes version and compatible add-on/controller versions | Reviewed compatibility matrix from 20.2 |
+
+Do not proceed if a prerequisite is merely described in a ticket but has no owner, approved identifier and validation evidence. For example, a private subnet with no route to the required AWS service endpoints can produce a cluster that exists but cannot bootstrap its nodes or controllers.
+
+#### The dependency sequence
+
+The following order separates AWS infrastructure from Kubernetes objects. This matters because Terraform cannot reliably configure a Kubernetes provider against a cluster that has not yet been created and made reachable.
+
+| Order | Layer | Creates or configures | Must be true before the next layer |
+|---:|---|---|---|
+| 1 | Account and network inputs | Reads approved account, VPC, private subnet, security-group and endpoint IDs | IDs belong to the intended account and Region; all three AZs are represented |
+| 2 | Encryption and IAM | KMS key reference, EKS cluster role, node role and policy attachments | Trust principals and permissions pass review; no broad administrator policy |
+| 3 | EKS control plane | Cluster, private API endpoint, control-plane logging, secret encryption and access-entry authentication | Cluster reaches ACTIVE; private DNS/API path works from approved operator network |
+| 4 | Initial compute | Small managed system node group on private subnets | Nodes join and become Ready; system capacity is not starved by application workloads |
+| 5 | Core managed add-ons | VPC CNI, CoreDNS, kube-proxy, EBS CSI and Pod Identity Agent at compatible pinned versions | Add-ons report ACTIVE/healthy; DNS and pod networking tests pass |
+| 6 | Cluster access | Explicit access entries and namespace-scoped Kubernetes RBAC | Approved SRE/operator access succeeds; unapproved role access is denied |
+| 7 | Capacity automation | Karpenter controller role, interruption queue, NodeClass and NodePool | Controller is healthy; test workload schedules only onto approved capacity |
+| 8 | Platform controls | Admission, policy engine, observability agents, secrets integration and GitOps bootstrap | Policies enforce; telemetry arrives; ownership transfers cleanly to Argo CD |
+| 9 | Workload onboarding | Namespaces, quotas, network policies and service Applications | Workload-specific readiness, security and rollback gates pass |
+
+**Important:** this is the logical dependency order, not a claim that every item belongs in one Terraform state. Keep foundational network, IAM, cluster and Kubernetes add-on ownership in separate state boundaries where that reduces blast radius and prevents provider bootstrap cycles. The repository's exact module/state layout must be reviewed before implementation.
+
+#### Step 1 — establish the cluster input contract
+
+Create an environment-specific input record from approved inventory. Do not place credentials or secret values in this file.
+
+Illustrative input file: `infra-live/prod-apps/us-east-1/20-eks/cluster.auto.tfvars`
+
+```hcl
+cluster_name             = "prod-apps-use1"
+environment              = "prod"
+aws_region               = "us-east-1"
+kubernetes_version       = "REPLACE_WITH_APPROVED_SUPPORTED_VERSION"
+vpc_id                   = "vpc-REPLACE_WITH_APPROVED_ID"
+app_subnet_ids           = [
+  "subnet-REPLACE_AZ_A",
+  "subnet-REPLACE_AZ_B",
+  "subnet-REPLACE_AZ_C"
+]
+eks_secrets_kms_key_arn  = "arn:aws:kms:us-east-1:123456789012:key/REPLACE"
+sre_platform_role_arn    = "arn:aws:iam::123456789012:role/meridian-prod-sre"
+developer_role_arn       = "arn:aws:iam::123456789012:role/meridian-prod-readonly"
+```
+
+The values above are deliberately placeholders. The subnet IDs must resolve to private subnets in three distinct Availability Zones in the `prod-apps` account. Do not commit a real account identifier or environment secret into a public repository. In a private implementation repository, source non-secret identifiers from the approved inventory/state outputs and validate them before planning.
+
+A useful preflight checklist is:
+
+- [ ] The AWS caller identity is the intended Terraform execution role in the intended account.
+- [ ] The selected Region is `us-east-1` for this cluster.
+- [ ] The VPC ID belongs to that account and Region.
+- [ ] Exactly the approved private subnet set is supplied and spans three AZs.
+- [ ] The KMS key is enabled and its key policy permits the EKS service path and approved administrators.
+- [ ] The cluster role trust policy trusts the EKS service, not human users or application pods.
+- [ ] The node role has only the permissions required for worker-node operation and approved add-ons.
+- [ ] The remote state key is unique to this cluster and access is limited to its owning pipeline/team.
+
+#### Step 2 — create the cluster control plane, then wait for readiness
+
+Use the EKS module pattern in 20.3 with the reviewed module/provider lockfile. Keep the cluster endpoint private. Enable the required control-plane logs and envelope encryption for Kubernetes Secrets. The cluster's AWS IAM role is assumed by the EKS service; it is not the role that application pods use to call AWS APIs.
+
+A successful Terraform plan is not proof that the control plane is reachable. The post-creation acceptance checks for a real non-production integration run would include:
+
+```bash
+aws sts get-caller-identity
+
+aws eks describe-cluster \
+  --name prod-apps-use1 \
+  --region us-east-1 \
+  --query 'cluster.{status:status,version:version,endpoint:endpoint,logging:logging.clusterLogging}'
+
+aws eks list-access-entries \
+  --cluster-name prod-apps-use1 \
+  --region us-east-1
+```
+
+Expected observations: the caller is the approved role/account; cluster status is `ACTIVE`; the version matches the approved matrix; the endpoint is private-only; required log types are enabled; and access entries contain only approved principals. These are commands for a separately approved integration environment, not commands to run against production as part of this no-deploy exercise.
+
+If the cluster is ACTIVE but the API cannot be reached, investigate private DNS resolution, VPN/Direct Connect/TGW routes, security-group rules and the operator's source network. Do not temporarily enable public endpoint access to bypass the problem.
+
+#### Step 3 — bring up only the initial system capacity
+
+The EKS control plane is managed by AWS; it does not itself provide worker capacity for CoreDNS, networking agents or controllers. The initial managed system node group supplies a small, stable foundation. Keep it separate from Karpenter-managed application capacity.
+
+The example in 20.3 uses three system nodes as a starting pattern, not a final sizing result. Confirm the chosen architecture is supported by every required add-on and controller. The example uses ARM-based Bottlerocket; do not mix ARM nodes with x86-only images or unverified DaemonSets. If an application requires another architecture, declare that requirement in its scheduling constraints and provide a compatible NodePool.
+
+In a real integration test, verify:
+- The managed node group reaches ACTIVE and instances register with the expected labels.
+- Nodes are Ready and distributed across the intended AZs.
+- Core system pods have sufficient requests and are not blocked by the system-node taint.
+- Node security groups permit only the documented control-plane, DNS and service paths.
+- The private subnets have enough IP headroom for nodes, pods and load-balancer targets.
+
+A node group that is ACTIVE while nodes remain NotReady is not a successful cluster bootstrap. Inspect node events, kubelet/bootstrap logs, subnet IP availability, security-group paths, IAM permissions and API endpoint reachability.
+
+#### Step 4 — install core add-ons in a controlled order
+
+Use the add-on compatibility matrix from 20.2 and the detailed configuration in 20.4. Pin versions; never let a production plan silently select the newest add-on release. Confirm the VPC CNI configuration before increasing pod density or enabling network policy.
+
+The initial acceptance order is:
+1. VPC CNI is healthy and pods receive routable addresses from the intended subnet design.
+2. CoreDNS is healthy and pods can resolve approved internal names.
+3. kube-proxy is healthy and Service networking works.
+4. EBS CSI is healthy and a disposable test PVC can bind in an approved test cluster.
+5. Pod Identity Agent is healthy and a dedicated test workload can obtain only its intended role credentials.
+
+Do not test credential access by printing credentials into logs or terminal transcripts. Test authorization by calling a harmless, explicitly permitted API operation and a second operation that must be denied; retain only the API result and CloudTrail evidence, never the secret credential material.
+
+#### Step 5 — prove human and automation access boundaries
+
+Create access entries only for named roles in the approved access matrix. EKS authentication answers who may authenticate; Kubernetes RBAC and EKS access policies determine what that principal may do. Avoid a single shared administrator role for developers, CI, Argo CD and Karpenter.
+
+Required negative tests include:
+- A developer role cannot list Secrets or create workloads in another squad's namespace.
+- A CI plan role cannot mutate Kubernetes resources.
+- A GitOps deployment role cannot administer cluster-scoped resources unless a specific reviewed platform Application requires it.
+- A payments principal cannot access the non-payment cluster, and an apps principal cannot administer payments.
+- A removed/expired access entry no longer grants cluster access after the approved revocation process completes.
+
+Record the expected denial as a successful security test. Do not “fix” a denied test by broadening the role until it passes.
+
+#### Step 6 — hand off to Karpenter and GitOps without split ownership
+
+Keep the initial system node group available for critical system pods. Karpenter's controller needs its own Pod Identity or approved IAM role, interruption handling and narrowly scoped EC2 launch permissions. Its NodePools/EC2NodeClasses must constrain instance families, architectures, capacity types, subnets, security groups, AMIs, labels and taints to the approved fleet design.
+
+After Karpenter and the core add-ons are healthy, bootstrap Argo CD using the controlled management-cluster process in Section 21. Define a clear ownership handoff:
+- Terraform owns AWS resources and the bootstrap boundary.
+- Argo CD owns Kubernetes add-ons and workload manifests after handoff.
+- Karpenter owns the EC2 capacity it provisions through its NodePools.
+- Application teams own service-level resources within approved namespace boundaries.
+
+Never have Terraform and Argo CD continuously reconcile the same Kubernetes object. That creates competing controllers and unpredictable drift correction.
+
+#### Step 7 — produce a cluster acceptance record
+
+For each of the nine production clusters, retain a review record with these fields:
+
+| Evidence | Required result |
+|---|---|
+| Identity | Account, Region, cluster ARN and execution-role identity match inventory |
+| Network | Private API reachable only from approved paths; subnet/AZ and endpoint checks pass |
+| Encryption/logging | Secret encryption key and required control-plane logs are configured |
+| Access | Approved roles work at intended scope; negative access tests are denied |
+| Nodes | System nodes Ready across intended AZs; architecture and taints match design |
+| Add-ons | Pinned versions and health status match the compatibility matrix |
+| Pod networking/DNS | Disposable test pod obtains expected network identity and resolves approved names |
+| Workload identity | Allowed API call succeeds; disallowed API call is denied |
+| Capacity | Karpenter provisions only approved capacity; interruption/disruption behavior is tested |
+| Operations | Dashboards, alerts, upgrade owner, recovery owner and support runbook are recorded |
+
+For `mgmt-nonprod` and `mgmt-prod`, add Argo controller reconciliation load, repository availability, spoke connectivity, backup/restore and management-cluster recovery evidence. Do not assume the workload-cluster acceptance record is sufficient for a management hub.
+
+#### No-deploy validation for this repository
+
+The following checks are safe static/documentation checks when run in a local copy with the required tools installed. They do not contact AWS or create resources:
+
+```bash
+terraform fmt -check -recursive
+terraform -chdir=infra-live/prod-apps/us-east-1/20-eks init -backend=false
+terraform -chdir=infra-live/prod-apps/us-east-1/20-eks validate
+```
+
+The directory above is a proposed future implementation-repository path, not a directory currently present in this documentation repository. Therefore these commands cannot be reported as passing here. When the actual Terraform files exist, initialize against a mocked/local validation configuration or the approved remote backend as appropriate; never use `-backend=false` as evidence that remote state, locking or IAM access works.
+
+For the current documentation-only PR, validate the code fences, heading order, links and consistency with the nine-cluster inventory. A future implementation repository must additionally run provider/module schema checks, policy tests, plan review and non-production integration tests. Production apply remains outside this guide's scope.
+
 ### 20.4 EKS add-ons and VPC CNI
 
 Install core managed add-ons before compute. Pin exact add-on versions in the environment's compatibility manifest.
@@ -4611,6 +5232,120 @@ Artifact gate:
 
 Admission policy verifies approved signer/identity and provenance before allowing production images. Test valid and deliberately unsigned/untrusted images in staging before production enforcement.
 
+#### Admission-time image trust enforcement — proposed Kyverno/Cosign pattern
+
+Section 21.6 says production admission must verify signatures and provenance. This subsection makes that control concrete. The blueprint does not mandate a policy engine or signing technology, so this is a **proposed implementation choice**, not a source-PDF requirement: use Kyverno ImageValidatingPolicy with Cosign keyless signatures for the Meridian GitHub Actions release workflow. Record the choice in an ADR before implementation. If the organization selects AWS Signer/Notation or another verifier instead, replace this policy and its tests rather than running two competing trust standards.
+
+Kyverno's current documentation describes ImageValidatingPolicy as its image-signature and attestation policy type, while the older ClusterPolicy type is marked deprecated. Pin a supported Kyverno release and validate the policy against that release's installed CRD before promotion. References: [Kyverno ImageValidatingPolicy](https://kyverno.io/docs/policy-types/image-validating-policy/) and [Kyverno migration guidance](https://kyverno.io/docs/guides/migration-to-cel/).
+
+**What admission must prove**
+
+1. The image is from an approved Meridian ECR repository.
+2. The image is referenced by digest, not a mutable tag.
+3. The image has a valid signature from the exact protected GitHub Actions release workflow for that service.
+4. A signed SLSA provenance attestation exists and verifies under the trusted signer.
+5. If any check fails, the production admission request is denied after the policy has passed its staged rollout gates.
+
+A valid signature proves that an accepted identity signed the artifact; it does not prove the source was reviewed, the workflow was safe, the image passed vulnerability policy, or the runtime is secure. Those controls remain separate gates in CI and runtime operations.
+
+**Illustrative policy file:** platform-addons/kyverno/policies/verify-meridian-release-images.yaml
+
+The example is scoped to the orders ECR repository in both production Regions. Add other services through reviewed policy data or generated policies; do not broaden the registry pattern to every image in every account. The workflow subject is an example and must exactly match the signing certificate identity produced by the pinned Cosign/GitHub Actions workflow.
+
+```yaml
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: verify-orders-release-images
+spec:
+  validationActions:
+    - Audit
+  failurePolicy: Fail
+  webhookConfiguration:
+    timeoutSeconds: 15
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "statefulsets", "daemonsets"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs", "cronjobs"]
+  matchImageReferences:
+    - glob: "123456789012.dkr.ecr.us-east-1.amazonaws.com/orders*"
+    - glob: "123456789012.dkr.ecr.us-west-2.amazonaws.com/orders*"
+  validationConfigurations:
+    required: true
+    verifyDigest: true
+    mutateDigest: false
+  credentials:
+    allowInsecureRegistry: false
+    providers:
+      - amazon
+  attestors:
+    - name: ordersRelease
+      cosign:
+        keyless:
+          identities:
+            - issuer: "https://token.actions.githubusercontent.com"
+              subject: "https://github.com/meridian/orders/.github/workflows/release.yml@refs/heads/main"
+          ctlog:
+            url: "https://rekor.sigstore.dev"
+  attestations:
+    - name: ordersProvenance
+      intoto:
+        type: "https://slsa.dev/provenance/v1"
+  validations:
+    - expression: >-
+        images.containers.map(image,
+          verifyImageSignatures(image, [attestors.ordersRelease])
+        ).all(result, result > 0)
+      message: "Every orders image must have a valid signature from the approved release workflow."
+    - expression: >-
+        images.containers.map(image,
+          verifyAttestationSignatures(
+            image,
+            attestations.ordersProvenance,
+            [attestors.ordersRelease]
+          )
+        ).all(result, result > 0)
+      message: "Every orders image must have a verifiable SLSA provenance attestation."
+```
+
+This policy is deliberately introduced in Audit mode. After positive and negative tests pass in a disposable staging cluster, review policy reports and webhook latency, then change the enforcement action to Deny through a separate reviewed promotion. The sample does not yet evaluate individual provenance predicate fields such as source repository, source commit, builder identity or build invocation. Add those CEL conditions only after the exact attestation schema emitted by CI is fixed and captured as a versioned test fixture. Do not claim provenance is trustworthy merely because an attestation object exists.
+
+**Important implementation details**
+
+- Replace the account ID and exact workflow identity with approved values. For payments, use a separate policy, payment ECR account and payment release identity; do not reuse the non-payment role or signer identity.
+- Verify the actual Cosign certificate subject and issuer from a test signature. GitHub OIDC subject formats and workflow identity details must be observed, not guessed.
+- The ECR registry must be reachable by the Kyverno verification components. Configure the supported AWS registry credential provider/permissions for the pinned Kyverno release; do not place a static ECR password in the policy or Git.
+- Kyverno's admission webhook becomes a production dependency. Run multiple replicas across AZs, use a disruption budget and resource requests, monitor request latency/error metrics, and test ECR/Sigstore network failures. With fail-closed behavior, a verifier outage can block new pod/controller admissions; existing running pods continue, but rescheduling and scaling may be affected.
+- Start in Audit mode, then enforce only after webhook availability, signature lookup, registry authentication, cache behavior, policy coverage and exception handling have been tested. Never use a broad namespace or registry exclusion to make a failed rollout appear healthy.
+- Policy exceptions must be time-bound, owner-approved, narrowly scoped and audited. They must not become a permanent bypass for a service or namespace.
+
+**Required negative and positive tests**
+
+| Test fixture | Expected result |
+|---|---|
+| Orders image with approved digest, workflow signature and valid provenance | Allowed |
+| Same image digest with no signature | Denied after enforcement |
+| Image signed by a different GitHub repository/workflow | Denied |
+| Image signed by an untrusted issuer | Denied |
+| Image with a signature but no provenance attestation | Denied |
+| Image with malformed or unverifiable provenance | Denied |
+| Tag-only image reference | Rejected by the digest policy/verification configuration |
+| Non-payment workload attempts to use a payments ECR repository | Denied by repository and identity boundary |
+| Kyverno cannot reach ECR or transparency-log dependency | Admission failure is observable; no silent fail-open |
+| Approved, time-bound exception | Only the named workload is exempt; expiry and owner are visible |
+
+Use version-pinned Kyverno CLI tests with positive and negative resource fixtures, then repeat the same cases against a disposable EKS cluster with the real ECR registry, signer and admission webhook. A YAML parse or successful policy installation is not proof that a signature was checked. Retain policy test output, admission decisions, policy reports, webhook latency/error graphs and the exact image digest as release evidence.
+
 ECR strategy:
 - One repository per service, immutable release tags and lifecycle rules retaining deployed digests and attestations.
 - Replicate images from us-east-1 to us-west-2; verify completion before DR promotion.
@@ -5317,7 +6052,7 @@ This is a per-pod starting point, not a fixed value for every service. Calculate
 
 **maximum application connections = replicas × pool maximum**
 
-Then model proxy multiplexing, transaction pinning, reader endpoints, background jobs, migrations and failover. A connection proxy cannot multiplex every session feature or long-running transaction. Monitor client connections, database connections, borrow latency, queue depth, connection pinning and rejected connections.
+Then model proxy multiplexing, transaction pinning, reader endpoints, background jobs, migrations and failover. A connection proxy cannot multiplex every session feature or long-running transaction. Monitor client connections, database connections, borrow latency, queue depth, connection pinning and rejected connections. For Aurora PostgreSQL, review the documented RDS Proxy pinning conditions: session-state changes such as SET can pin a client session to a database connection and reduce multiplexing. Track DatabaseConnectionsCurrentlySessionPinned and validate the actual ORM/driver behavior under load; do not assume the proxy will reduce every client connection to a small fixed backend pool.
 
 Operational controls:
 - Use writer endpoint for writes and reader endpoint only for queries safe against replica lag.
@@ -5656,6 +6391,176 @@ Define alerts from service SLOs and measured baselines, not generic CPU threshol
 - Mask/tokenize personal and payment-related fields before analytics ingestion. Restrict Lake Formation access at database/table/column/row levels as appropriate.
 - Do not use production snapshots to seed developer environments without an approved de-identification pipeline.
 - Break-glass DBA access is time-bound, approved, recorded and reviewed.
+
+### 22.17.1 Data-service implementation sequence and account boundaries
+
+The data platform is not one shared database estate. Each data service belongs to a workload account and has an explicit owner, data classification, network boundary, encryption key, backup policy and recovery procedure. The payments data path remains in the payments account. Shared-services may host central telemetry and artifact services, but it must not become a shortcut around payment data isolation.
+
+**Implementation order for each data service**
+
+1. Approve the data owner, classification, residency, retention, RPO/RTO and deletion policy.
+2. Create account-local KMS keys and key policies. Separate encryption administrators from data operators.
+3. Create private subnets/security groups and VPC endpoints required by the service. Prove no public route or unintended TGW path exists.
+4. Create the managed service using a version-pinned Terraform module and account-local state.
+5. Configure authentication and authorization before application onboarding. Prefer IAM/database authentication where supported; otherwise use Secrets Manager and tested rotation.
+6. Create service-specific tables, schemas, topics, indexes and lifecycle policies. Use migration jobs and infrastructure PRs, not manual console changes.
+7. Add service dashboards, alerts, audit logs, backup policy and cross-Region replication.
+8. Run functional, authorization-negative, load, restore and failover tests in a disposable environment.
+9. Record acceptance evidence and hand ownership to the service squad plus platform/SRE.
+
+A module output is not an application contract. The service team must document connection endpoints, TLS requirements, credentials/identity, timeouts, retry behavior, schema compatibility, data ownership, and failure behavior.
+
+**Recommended state ownership**
+
+| State boundary | Owns | Must not own |
+|---|---|---|
+| Account/network | VPC, private subnets, routes, endpoints, security groups | DB schemas or application users |
+| Data foundation | Aurora/DynamoDB/Valkey/MSK/OpenSearch resources, KMS integration, service-level monitoring | Kubernetes workload releases |
+| Data access | IAM roles/policies, database grants, topic ACLs, collection access | Broad account administrator permissions |
+| Application schema | Versioned migrations, indexes and table access patterns | Shared network or KMS keys |
+| Backup/recovery | Backup plans, vault copies, restore automation and evidence | Routine application release lifecycle |
+
+Do not force all resources into one state because they share a product name. Separate states where ownership, blast radius, lifecycle or provider bootstrap differs.
+
+### 22.17.2 DynamoDB access patterns, idempotency and global-table safety
+
+The blueprint uses DynamoDB for high-volume key-value access and global-table replication. Design tables from access patterns, not from a relational entity diagram. Before writing Terraform, list every query the service needs, its partition key, sort key, expected item size, write/read rate, TTL behavior and consistency requirement.
+
+Example access-pattern record for an order-status table:
+
+| Access pattern | Key design | Consistency / behavior |
+|---|---|---|
+| Read order by ID | PK = ORDER#<orderId>, SK = META | Strongly consistent local read when immediate confirmation is required |
+| List order events | PK = ORDER#<orderId>, SK = EVENT#<timestamp>#<eventId> | Query by order partition; paginate |
+| Find customer orders | GSI1PK = CUSTOMER#<customerId>, GSI1SK = CREATED#<timestamp>#<orderId> | Eventual GSI read; do not use for payment authorization |
+| Idempotency lookup | PK = IDEMPOTENCY#<clientKey>, SK = REQUEST | Conditional put; retain beyond retry window |
+| Expire temporary workflow state | TTL attribute = expiresAt | TTL is asynchronous cleanup, not a correctness timer |
+
+Use conditional writes for idempotency and state transitions. A request with the same idempotency key and same payload returns the stored result; a reused key with a different payload is rejected. Store a payload hash and result reference, not sensitive request contents. TTL cleanup is eventually processed; application logic must check expiresAt itself.
+
+**Global-table design warning:** the blueprint's two-Region pattern is not proof that every table can safely accept concurrent writes in both Regions. DynamoDB MREC replicates asynchronously and uses last-writer-wins conflict resolution at item level; concurrent changes to one item can overwrite one another. MREC is suitable only when the application can tolerate that behavior or enforces single-Region write ownership per entity. If the business requires stronger cross-Region consistency, evaluate MRSC's three-Region/witness requirements and latency/cost implications as a separate architecture decision; do not silently assume MRSC fits the two-Region Meridian topology. See [AWS global-table consistency modes](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/V2globaltables_HowItWorks.html) and [MREC design guidance](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-global-table-design.html).
+
+For the active-passive blueprint, route writes for an entity to one designated writer Region. Keep the writer Region in a durable control-plane configuration and include a failover epoch/fencing token in state transitions where duplicate writers could cause business harm. The failover runbook must explicitly transfer writer ownership; a DNS change alone is not a data consistency mechanism.
+
+Illustrative Terraform contract (module interface; verify exact AWS provider schema and module implementation before use):
+
+~~~hcl
+module "orders_table" {
+  source = "git::https://github.com/meridian/infra-modules.git//dynamodb-global-table?ref=REVIEWED_MODULE_TAG"
+
+  name                       = "orders"
+  billing_mode               = "PAY_PER_REQUEST"
+  hash_key                   = "PK"
+  range_key                  = "SK"
+  point_in_time_recovery     = true
+  deletion_protection        = true
+  server_side_encryption_key = aws_kms_key.orders_dynamodb.arn
+  replicas                   = ["us-east-1", "us-west-2"]
+  ttl_attribute              = "expiresAt"
+  stream_enabled             = true
+  stream_view_type           = "NEW_AND_OLD_IMAGES"
+}
+~~~
+
+Do not enable streams, TTL or GSIs without documenting their consumer and cost. For each GSI, model the write amplification and hot-key risk. Use on-demand capacity during uncertain early traffic, then evaluate provisioned capacity with autoscaling only after workload data exists. Alarm on throttled requests, consumed capacity, system errors, conditional-check failures and replication latency.
+
+### 22.17.3 MSK event contract, outbox and replay safety
+
+Kafka is an event log, not a distributed transaction manager. The producer must not commit a database order and then publish an event in a separate unprotected step: a crash between those operations creates missing or duplicate events.
+
+Use the transactional outbox pattern:
+1. In one Aurora transaction, update the business record and insert an outbox row with a globally unique event ID, aggregate ID, aggregate version, event type and schema version.
+2. A CDC publisher reads committed outbox rows and publishes to the approved MSK topic.
+3. The consumer stores the processed event ID (or aggregate version) with its own state change in one transaction.
+4. Duplicate deliveries are harmless because the consumer checks the event ID/sequence before applying side effects.
+5. Outbox rows are retained until the publisher's confirmed progress and retention policy allow cleanup.
+
+Do not claim end-to-end exactly-once delivery across Aurora, Kafka, consumers and external APIs. Design for at-least-once delivery with idempotent processing. Kafka producer idempotence and transactions improve Kafka-side guarantees, but they do not make an external payment API part of the same atomic transaction.
+
+**Topic contract**
+
+| Setting | Design rule |
+|---|---|
+| Partition key | Aggregate ID (for example orderId) to preserve per-order ordering |
+| Replication factor | 3 across AZs for production topics |
+| min.insync.replicas | 2 for critical topics; producer acks=all |
+| Retention | Business/replay requirement, not an arbitrary default |
+| Schema | Versioned Avro/Protobuf/JSON Schema with compatibility checks |
+| ACL | Service-specific topic read/write identity; no shared superuser |
+| Consumer group | Stable service identity; monitor lag and rebalance churn |
+| PII | Avoid sensitive payloads; use references to controlled data stores |
+
+Illustrative topic configuration (apply through the approved Kafka administration path and verify broker-version support):
+
+~~~properties
+cleanup.policy=delete
+retention.ms=604800000
+min.insync.replicas=2
+max.message.bytes=1048576
+unclean.leader.election.enable=false
+~~~
+
+Producer configuration should use idempotence, acks=all, bounded retries and delivery timeout. Consumer handlers must commit offsets only after durable side effects are committed. For long-running handlers, pause/resume partitions and bound in-flight work; do not let a single poison message block a partition forever. Send invalid messages to a controlled DLQ with original topic/partition/offset, schema version and failure reason, while excluding secrets and personal data.
+
+**Cross-Region MSK Replicator is asynchronous.** Replicated topics do not guarantee that a consumer's exact offset or every in-flight record has arrived at the target Region at failover time. Use stable event IDs and aggregate versions, measure replication lag, define replay windows and reconcile duplicates/gaps after promotion. The failover procedure must switch producer and consumer ownership and prevent both Regions from executing the same business side effects.
+
+### 22.17.4 Valkey and OpenSearch correctness boundaries
+
+**Valkey**
+- Cache-aside is the default: read cache, fetch source of truth on miss, populate with a bounded TTL.
+- Invalidate or version cache entries after committed writes. Do not treat cache eviction as data loss.
+- Use TTL jitter to avoid synchronized expiration and stampedes.
+- Protect hot keys with request coalescing, bounded concurrency and fallback behavior.
+- Use separate key prefixes and ACL identities by service; no shared unrestricted default user.
+- Do not store payment secrets or authoritative order state only in cache.
+- For session/cart Global Datastore, define conflict and session ownership behavior; test replication lag and stale reads before regional promotion.
+- Capacity planning includes memory fragmentation, replicas, failover overhead and reserved headroom—not just logical dataset size.
+
+**OpenSearch**
+- Treat search indexes as derived data. Aurora/DynamoDB/event streams remain the authoritative source.
+- Use deterministic document IDs and version/sequence controls so replay is idempotent.
+- Define index templates, shard/replica counts, refresh interval and rollover/retention based on measured data volume and query patterns.
+- Prefer alias-based reindex: build new versioned index, backfill, dual-write or replay changes, compare counts/sample queries, atomically switch read alias, retain old index for rollback.
+- Do not perform destructive in-place mapping changes. A field type change generally requires a new index and reindex.
+- Protect domain access with IAM/SAML/approved fine-grained access controls and private network policy.
+- Snapshot to S3 and test restores; cross-Region replication or a replicated snapshot bucket does not replace a restore drill.
+
+### 22.17.5 Data-service acceptance tests and evidence
+
+For each database, stream, cache and search domain, test both successful behavior and the failure boundary.
+
+| Test | Expected result | Evidence |
+|---|---|---|
+| Unapproved namespace connects to Aurora | Denied at network and database authorization layers | Security-group review, DB audit and negative connection result |
+| Runtime DB role attempts DDL or DELETE | Denied unless explicitly approved for that service | SQL test output and grants snapshot |
+| Expired/rotated DB credential | New credential works; old credential rejected after overlap | Rotation log and authentication evidence |
+| Duplicate order command | One business order; repeated request returns same result | Idempotency record and integration test |
+| Concurrent state transition | Conditional write prevents invalid transition | Test report and conditional-failure metric |
+| MREC simultaneous write conflict | Behavior matches documented single-writer policy; conflict surfaced/reconciled | Conflict simulation and audit record |
+| Kafka duplicate event | Consumer side effect occurs once | Processed-event ledger and consumer test |
+| Kafka poison event | Bounded retry, DLQ evidence, partition continues safely | DLQ sample without sensitive data |
+| MSK Region replication lag | Alert fires before RPO is breached | Lag metric and alert test |
+| Valkey eviction/outage | Source-of-truth fallback preserves correctness | Cache-failure test |
+| OpenSearch rebuild | New index reconciles before alias switch | Document-count/query comparison |
+| Backup restore | Restored data passes integrity and application checks | Restore report and measured RTO/RPO |
+
+A test is complete only when the expected result, observed result, timestamp, environment, commit/module version, evidence location and owner are recorded.
+
+### 22.17.6 Data privacy and regulated-data handling
+
+Classify fields before they enter logs, Kafka events, search documents, caches or analytics. Use tokenization or opaque references for payment data; do not copy cardholder data into generic logs, traces, search indexes or data lake raw zones. Data minimization is stronger than trying to redact every downstream copy.
+
+For each data class, define:
+- allowed storage services and Regions;
+- encryption key owner and authorized decrypt principals;
+- access approval and audit requirements;
+- retention, deletion and legal-hold rules;
+- backup retention and deletion semantics;
+- masking/tokenization requirements for nonproduction;
+- subject-access and deletion workflow where applicable;
+- evidence required for PCI DSS, privacy and SOC 2 control testing.
+
+The platform team supplies controls and evidence; the data owner and compliance/security functions approve classification and retention. This guide is not a compliance attestation.
 
 ### 22.18 No-deploy validation and acceptance criteria
 
@@ -6175,7 +7080,216 @@ Integration validation in a dedicated non-production account (future work, not p
 
 ---
 
+### 23.12 OpenTelemetry Collector deployment and telemetry failure handling
+
+The collector is a production service, not a sidecar that can be ignored. Use the OpenTelemetry Collector distribution approved by the platform team, pin its image by digest, and split collection responsibilities between node-local agents and regional gateways. Agents collect local pod/node telemetry; gateways perform tail sampling, batching and export to the approved backends. Do not send every raw trace to every backend.
+
+Illustrative gateway configuration (validate component availability against the exact pinned Collector distribution; this is a configuration pattern, not a ready-made deployment):
+
+~~~yaml
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 75
+    spike_limit_percentage: 15
+  filter/drop-health:
+    error_mode: ignore
+    traces:
+      span:
+        - 'attributes["http.route"] == "/health"'
+        - 'attributes["http.route"] == "/ready"'
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 50000
+    expected_new_traces_per_sec: 2000
+    policies:
+      - name: retain-errors
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: retain-slow
+        type: latency
+        latency:
+          threshold_ms: 1000
+      - name: baseline
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 5
+  batch:
+    send_batch_size: 8192
+    timeout: 5s
+
+exporters:
+  otlp/tempo:
+    endpoint: tempo-gateway.observability.svc:4317
+    tls:
+      insecure: false
+  prometheusremotewrite/amp:
+    endpoint: https://aps-workspaces.us-east-1.amazonaws.com/workspaces/REPLACE/api/v1/remote_write
+    auth:
+      authenticator: sigv4auth
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/drop-health, tail_sampling, batch]
+      exporters: [otlp/tempo]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [prometheusremotewrite/amp]
+~~~
+
+The sample intentionally omits the SigV4 authenticator extension declaration, IAM role binding, TLS CA configuration, exporter retry/queue tuning and the exact supported component versions. Add these from the pinned Collector distribution and deployment chart. The sample also assumes a gateway topology in which all spans for one trace reach the same tail-sampling decision point; load balancing must use trace-aware routing, otherwise partial traces can be sampled inconsistently.
+
+**Capacity and failure behavior**
+- Size memory using measured span rate, average span size, tail-sampling decision window and expected trace fan-out. A collector restart can lose in-memory tail-sampling state.
+- Use persistent sending queues only where the selected exporter and deployment model support durable storage; document queue storage, disk capacity and replay behavior.
+- Monitor receiver accepted/refused spans, exporter sent/failed spans, queue size/capacity, memory limiter events, CPU, restarts and end-to-end telemetry freshness.
+- A telemetry backend outage must not block customer requests. SDKs and collectors use bounded queues/timeouts; drop behavior is observable and documented.
+- Keep audit/security logs on their required durable path. Trace sampling and metric relabeling must never suppress security evidence.
+- Test collector rollout, gateway loss, AMP throttling, Tempo unavailability, queue saturation and recovery replay.
+
+### 23.13 Prometheus recording rules and alert examples
+
+The following rule examples complement the SLI definitions. They are illustrative: align metric names, labels and query windows with the actual instrumentation contract and test each expression with fixture data before paging.
+
+~~~yaml
+groups:
+  - name: meridian-platform-alerts
+    interval: 30s
+    rules:
+      - alert: CheckoutHighErrorRate
+        expr: |
+          sum(rate(http_server_requests_total{service="checkout",status_class="5xx"}[5m]))
+          /
+          clamp_min(sum(rate(http_server_requests_total{service="checkout"}[5m])), 1)
+          > 0.02
+        for: 5m
+        labels:
+          severity: page
+          service: checkout
+          tier: "0"
+          squad: commerce
+        annotations:
+          summary: "Checkout 5xx rate exceeds 2%"
+          runbook_url: "https://REPLACE_WITH_APPROVED_RUNBOOK"
+
+      # Add AuroraConnectionPressure only after the CloudWatch-to-Prometheus
+      # metric mapping is defined. Alert on current client/database connections
+      # against the approved connection budget; do not divide unrelated metrics.
+
+      - alert: KafkaConsumerLagGrowing
+        expr: |
+          sum by (cluster, topic, consumergroup) (kafka_consumergroup_lag)
+          > 10000
+        for: 10m
+        labels:
+          severity: page
+          service: order-events
+          tier: "0"
+          squad: commerce
+        annotations:
+          summary: "Order event consumer lag exceeds the configured threshold"
+~~~
+
+The Aurora example above is a placeholder ratio and must not be used as a production alert: the numerator and denominator are not guaranteed to be compatible metrics. Replace it with a real connection-limit metric or a documented connection budget (connections / approved max_connections). Keep this explicit to prevent a copied example from silently generating meaningless alerts.
+
+For AMP Alertmanager, note that Amazon Managed Service for Prometheus currently supports Amazon SNS as the Alertmanager receiver and routes to SNS topics in the same account. If the incident platform is in another account, use an approved SNS-to-event integration or a separately operated Alertmanager; do not assume arbitrary webhook receivers are supported. See [AMP Alertmanager documentation](https://docs.aws.amazon.com/prometheus/latest/userguide/AMP-alert-manager.html).
+
+### 23.14 Telemetry cardinality, retention and access governance
+
+The blueprint's approximately 12 million active series is a planning envelope, not a target to consume. Establish a per-team budget and alert before the account/workspace limit or cost threshold is reached.
+
+- Ban unbounded labels such as user ID, order ID, email, session ID, raw URL, exception message and SQL text from metric dimensions.
+- Normalize paths to route templates; use bounded status classes and error codes.
+- Keep high-cardinality identifiers in traces/logs under privacy-approved controls, not Prometheus labels.
+- Require service owner, environment, Region, tier and squad labels with controlled values.
+- Review top series by metric and label before onboarding a service and after each major release.
+- Use recording rules for frequently queried aggregations; avoid dashboards that repeatedly scan huge raw series.
+- Define metric retention and downsampling/export separately from log and trace retention.
+- Restrict query access to sensitive log groups, trace attributes and payment operational telemetry through SSO groups and audited roles.
+- Test deletion/retention behavior against legal hold and incident evidence requirements before applying lifecycle policies.
+
+### 23.15 FinOps implementation — cost allocation and showback
+
+FinOps is a continuous engineering control. The blueprint's cost figures are planning estimates, not a verified AWS quote or a committed budget. Establish the measurement pipeline before setting hard per-squad chargeback targets.
+
+**Implementation sequence**
+1. Define mandatory cost-allocation tags and controlled values: `meridian:environment`, `meridian:owner`, `meridian:squad`, `meridian:service`, `meridian:data-class`, `meridian:cost-center`.
+2. Enable Cost and Usage Reports (CUR 2.0) or the current approved Data Exports format in the payer/management account, delivered to a dedicated encrypted S3 bucket.
+3. Apply bucket ownership, KMS key policy, versioning, lifecycle and access controls; restrict raw billing data to FinOps and finance roles.
+4. Catalog the billing dataset in Glue and query it with Athena. Partition by billing period and use columnar formats where supported to control scan cost.
+5. Join CUR line items to the account/OU/service inventory and tag dictionary. Keep unallocated/shared spend visible; do not silently distribute it.
+6. Publish daily account/service/squad showback, monthly budget/forecast variance and unit economics such as cost per completed order.
+7. Reconcile monthly totals to the AWS billing console/invoice before distributing reports.
+8. Review savings plans/reservations, Graviton utilization, idle EBS/IPs/load balancers, NAT/data transfer, log ingestion, AMP series, OpenSearch hot storage and MSK broker utilization.
+9. Every optimization includes owner, expected savings, operational risk, rollback and measured result.
+
+**Allocation model**
+- Direct costs: attribute to the tagged account/resource/service where possible.
+- Shared platform costs: allocate by a published driver (cluster requests, runner minutes, telemetry ingestion, network bytes or agreed headcount) and retain the driver data.
+- Unallocated costs: report as unallocated with an owner and remediation deadline.
+- Credits, refunds, taxes and support fees: report separately; do not hide them in service unit costs.
+- Data transfer and shared network inspection: show as a platform/shared line item with a transparent allocation formula.
+
+**Budgets and anomaly response**
+- Set account and workload budgets using approved forecast and variance thresholds, not arbitrary blanket shutdowns.
+- Configure AWS Budgets notifications and Cost Anomaly Detection to finance/platform recipients.
+- A budget alarm must create an investigation and owner assignment; it must not automatically terminate production capacity.
+- Define a break-glass path for emergency scaling during Black Friday or incident recovery.
+- Track forecast error, untagged spend, unallocated shared spend, cost per order and cost of telemetry per service.
+
+**Cost evidence gate**
+A monthly FinOps record contains CUR delivery freshness, reconciliation result, tag coverage, unallocated percentage, top five variances, forecast, unit-cost trend, optimization decisions and named owners. A dashboard without reconciled source data is not financial control evidence.
+
+### 23.16 Compliance control and evidence register
+
+This blueprint is not a compliance certification. The platform should provide technical controls and repeatable evidence, while the compliance/security owner determines applicability, control interpretation, audit period and retention.
+
+| Control domain | Platform implementation evidence | Owner / review |
+|---|---|---|
+| Account governance | Organizations/Control Tower account inventory, SCPs, account vending logs, CloudTrail org trail | Cloud platform; quarterly |
+| Identity and access | IAM Identity Center assignments, role trust reviews, access analyzer findings, access recertification | Security; quarterly |
+| Network segmentation | IPAM allocation, TGW route tables, firewall policy, Reachability Analyzer and negative connectivity tests | Network/security; quarterly |
+| Encryption and key control | KMS key inventory, key policies, rotation status, decrypt audit events | Security/data owners; quarterly |
+| Vulnerability management | ECR scan reports, dependency/SAST findings, exception expiry and remediation SLA | Product security; per release/monthly |
+| Artifact integrity | SBOM, signed image digest, provenance, admission decision and policy test report | Platform security; per release |
+| Data protection | Classification, retention, backup jobs, Vault Lock state, restore test and deletion evidence | Data owner/compliance; monthly/quarterly |
+| PCI scope | Payments account boundary, payment-flow data map, access review, segmentation test, key management and evidence of restricted logs | PCI owner/QSA; per audit plan |
+| Privacy | Data inventory, purpose/retention, subject request workflow, masking, access logs and deletion evidence | Privacy owner; per policy |
+| Incident response | Incident timeline, alert delivery tests, access to evidence, postmortem and corrective actions | SRE/security; per incident |
+| Change management | PR approvals, CODEOWNERS, immutable workflow refs, plan/apply separation and deployment audit | Engineering governance; per change |
+| Resilience | Backup restore evidence, measured RPO/RTO, failover/failback exercise and remediation | SRE/business continuity; quarterly |
+
+Keep evidence in a restricted, tamper-evident repository with an index containing control ID, evidence owner, collection date, system/environment, retention, reviewer and source link. Avoid copying secrets, personal data or full payment records into audit evidence. Evidence collection should be automated where practical, but an automated green status is not a substitute for control-owner review.
+
+### 23.17 Operational game-days and service ownership completion gate
+
+Before a service is accepted into production:
+- the squad owns the service, dashboard, SLO, alert, runbook, on-call and cost;
+- the service has passed load tests at expected and event peak, including dependency saturation and recovery;
+- a release rollback and schema compatibility drill has been completed;
+- dependency outage, pod eviction, node replacement, AZ loss and telemetry-backend outage have been tested;
+- the team has demonstrated a page acknowledgement, escalation, mitigation and customer communication;
+- backup restore and regional recovery evidence exists for the data tier;
+- security negative tests prove cross-squad and cross-account access is denied;
+- all temporary exceptions have an owner and expiry.
+
+A service is not production-ready because its deployment is green. It is ready when its owners can detect failure, explain impact, mitigate safely, recover data and demonstrate evidence.
+
 ## 24. Final blueprint audit: coverage, discrepancies and completion gates
+
+> **Reading note:** Section 24 is a dated audit snapshot. Use Sections 25–26 and the current completion gates for later additions. Status rows below describe the audit snapshot, not an automatically refreshed live status.
 
 **Audit scope:** Sections 1–23 of this guide were compared with the uploaded Meridian Production AWS Platform Blueprint (November 28, 2026), including its architecture, roadmap, hardening notes, operating model and day-two appendices. This is a documentation coverage audit, not a review of deployed infrastructure. No AWS account, Terraform state, Kubernetes cluster, CI workflow or production telemetry system was accessed or changed.
 
@@ -6325,9 +7439,27 @@ The guide can be called a complete **implementation reference** only when:
 
 It can be called **production-ready** only after the actual environment has been deployed, secured, load-tested, audited and operated through successful incident and recovery exercises. This documentation project alone cannot establish that status.
 
-### 24.7 Audit conclusion
+### 24.7.1 Documentation expansion status versus actual engineering completion
 
-The guide is now a substantial end-to-end production-scale reference, but it is not an installer and should not be represented as production-ready. Close the P0 gaps in order, then validate the complete delivery path in a non-production AWS environment. Do not add more broad architecture prose until missing controls have concrete configuration, ownership and test evidence.
+The following implementation topics now have substantially expanded walkthroughs in this guide:
+
+| Topic | Documentation now includes | Still required before production |
+|---|---|---|
+| EKS cluster bootstrap | Dependency order, prerequisites, system node group, add-ons, access, Karpenter/GitOps handoff and acceptance record | Terraform modules, provider lockfile, policy checks, disposable EKS integration and production capacity tests |
+| Service delivery | Orders vertical slice, digest promotion, Argo CD/Rollouts and admission-time signature/provenance pattern | Actual workflows, signer identity, exact Kyverno release/CRDs, ECR authentication, negative admission tests and rollout drills |
+| Data platform | Aurora, DynamoDB, Valkey, OpenSearch, MSK, S3, outbox/idempotency, privacy, backup and data acceptance tests | Real modules/schemas, load tests, access tests, migration tests, measured restore/failover and data-owner approval |
+| Observability | OTel gateway pattern, SLI/SLO, alert routing, dashboards, cardinality, incident operations and telemetry failure behavior | Pinned collector deployment, validated exporter configuration, dashboards/rules, paging integration, external synthetics and load tests |
+| FinOps | CUR/Data Exports, S3/Glue/Athena showback, allocation drivers, budgets and cost evidence | Billing pipeline, tag coverage, finance reconciliation, account-specific cost allocation and approved budget thresholds |
+| Compliance | PCI/privacy/SOC 2 evidence register and ownership model | Applicability decisions, control mapping, operating evidence, independent assessment and auditor/QSA review |
+| Disaster recovery | Store-by-store restore, writer fencing, regional failover gates, game-day schedule and evidence template | Restore automation, isolated backup-vault test, measured RPO/RTO, full regional failover/failback and business sign-off |
+
+This distinction is deliberate. The guide is now a much more complete learning and implementation specification; it is not an executable platform repository. A documentation section being complete does not close the corresponding production engineering gate.
+
+### 24.7 Audit conclusion — historical snapshot
+
+This audit records the guide's status when Section 24 was written. Sections 25 and 26 subsequently add edge implementation patterns and an orders-service vertical slice; therefore, the backlog above must be read together with Section 25.9 and the Section 26 acceptance checklist. Do not treat the historical statements in this section as a claim that later work is absent. Conversely, adding an example does not mean it has passed Terraform, Helm, Kubernetes, AWS integration, security or operational validation.
+
+The current repository remains a documentation project, not an executable infrastructure repository. The P0/P1 items that still lack concrete implementation evidence remain open, especially admission-time artifact enforcement, compliance evidence, automated restore/DR proof, full DNS/ARC resources, payment-edge integration and toolchain/schema validation.
 
 
 ---
@@ -6766,4 +7898,858 @@ This is a policy template, not a drop-in workflow. Replace action placeholders o
 4. Exact version lockfile and schema validation across every Terraform module, Helm chart and Kubernetes CRD.
 5. Complete edge logging, DNS/ARC resources, private ALB listener/target-group contract and payments-account edge topology.
 
+### 25.10 Disaster-recovery automation, restore validation and evidence
+
+The DR design is not complete when replication is enabled. Meridian needs two distinct capabilities:
+
+- **Restore:** recover a known-good copy into an isolated account/Region after deletion, corruption, ransomware or operator error.
+- **Regional failover:** move service operation to the warm standby Region after an approved regional incident.
+
+These paths have different objectives and must be tested independently. Replication is for availability; backups are for recovery from replicated corruption or malicious changes.
+
+#### Recovery control plane and automation boundaries
+
+Keep the recovery runbook, infrastructure code, signed artifacts, KMS/key ownership records, DNS/ARC routing-control details and evidence index outside the primary Region's failure domain. The isolated backup-vault account must not depend on production credentials to protect or restore recovery points.
+
+Use a staged recovery workflow with human approval at destructive or data-authority transitions:
+
+1. **Detect and declare:** external watchdog and customer synthetics detect impact; incident commander classifies the incident as service/AZ/Region/data corruption/security event.
+2. **Choose the recovery path:** service recovery, restore from backup or regional failover. Record why the selected path meets the required RPO/RTO.
+3. **Protect evidence:** preserve CloudTrail, Config, database logs, security alerts, relevant object versions and incident timeline. Security incident response controls evidence access.
+4. **Authorize:** incident commander, data owner and security/backup owner approve the operation. Payment recovery additionally requires the payment owner.
+5. **Provision isolated recovery:** use the approved recovery account/Region, known-good Terraform commit, provider lockfile, signed images and pre-approved KMS grants.
+6. **Restore data:** restore the selected recovery point; never overwrite the only known-good copy.
+7. **Validate integrity:** run engine-level checks, schema checks, row/record counts, checksums or domain invariants, referential/business checks and application smoke tests.
+8. **Validate security:** verify encryption, IAM access, private endpoints, audit logging, malware/integrity controls and secret rotation.
+9. **Reconcile writes/events:** determine the last durable transaction/event, replay only idempotent events, identify duplicates/gaps and obtain business owner approval.
+10. **Release traffic:** only after data owner and service owner approve integrity and the incident commander authorizes routing.
+11. **Capture evidence:** record start/end timestamps, selected recovery point, measured RPO/RTO, test results, approvers, commands/automation version and deviations.
+12. **Improve:** create tracked corrective actions with owner and due date; repeat the failed test.
+
+Automation may collect inventory, check prerequisites, start approved restore jobs and assemble evidence. It must not independently choose the authoritative database, delete recovery points, promote a writer, disable a Region's fence or switch customer traffic without the explicit approval gate.
+
+#### Store-specific restore procedure
+
+| Store | Restore action | Integrity checks before use |
+|---|---|---|
+| Aurora PostgreSQL | Restore snapshot/PITR to a new cluster in isolated recovery VPC; restore parameter/security configuration from code; apply only approved KMS key grants | Cluster status, schema/migration version, critical table counts, referential checks, latest committed order/payment invariants, application read/write test |
+| DynamoDB | Point-in-time restore to a new table; restore indexes, TTL, streams, encryption and access configuration from code; do not overwrite original | Key/index definitions, item counts where feasible, sampled item checks, idempotency ledger, TTL semantics and conditional-write tests |
+| S3 | Recover object versions or restore backup copy; validate bucket policy, KMS, Object Lock, replication and lifecycle configuration | Object inventory, version IDs, checksums/ETags where appropriate, manifest completeness and sample decrypt/read |
+| OpenSearch | Restore snapshot to isolated domain or rebuild from authoritative source/events | Cluster health, index mappings/templates, shard allocation, document counts, alias targets and representative query results |
+| MSK | Recreate/restore topic configuration and ACLs; use replicated topics or replay from durable source/outbox/archive | Partition count/config, schema compatibility, event ID/sequence continuity, duplicate handling, consumer lag and replay bounds |
+| Valkey | Restore session/cart snapshot or promote healthy Global Datastore according to incident type; rebuild disposable hot cache | Session validity, cart durable-source reconciliation, TTL behavior, memory headroom and client failover |
+| Terraform state | Recover exact state object version from S3 versioning after approval; preserve the damaged version for forensics | State lineage/serial, resource inventory, KMS decrypt, lock operation and read-only plan comparison |
+| Git/GitOps | Rebuild from protected remote Git and signed commit/tag; verify pinned chart/image digests and branch protection | Commit signature/provenance, repo access, Argo desired-state diff and known-good release digest |
+
+For Aurora, planned switchover and unplanned failover are not interchangeable. AWS documents planned switchover as a no-data-loss operation when clusters are healthy and synchronized; unplanned failover can lose transactions not yet replicated. The runbook must measure actual replication lag and record the selected operation. See [Aurora Global Database DR guidance](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database-disaster-recovery.html).
+
+For DynamoDB MREC, do not equate asynchronous replication with zero RPO. AWS documents per-item last-writer-wins conflict resolution. A restored table or promoted Region must be checked against the single-writer/entity-ownership policy. See [DynamoDB global-table behavior](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/V2globaltables_HowItWorks.html).
+
+For AWS Backup Vault Lock, Compliance mode becomes immutable after the configured grace period. Test retention and restore procedures before starting that lock period; ensure no recovery point is accidentally retained forever. See [AWS Backup Vault Lock](https://docs.aws.amazon.com/aws-backup/latest/devguide/vault-lock.html).
+
+#### Regional failover decision gates
+
+Do not use a single health check as the failover trigger. Before promoting a data writer or changing routing, evaluate:
+
+| Gate | Required evidence | Stop condition |
+|---|---|---|
+| Incident scope | Independent external synthetics, AWS health and service dependency view | Evidence indicates only a local workload issue that can be mitigated without Region failover |
+| Write fencing | Old Region writer/consumers stopped or proven unable to commit side effects | Cannot prove single-writer ownership |
+| Aurora | Secondary cluster healthy; replication lag known; promotion method approved | Unknown data loss exceeds business tolerance |
+| DynamoDB | Local replica healthy; replication lag/conflict policy understood; writer ownership epoch changed | Concurrent writers could corrupt business state |
+| MSK | Replication lag/offset gap measured; event replay plan approved | Duplicate side effects cannot be safely reconciled |
+| Payments | Processor authorization/capture/refund state reconciled; idempotency controls ready | In-flight payment state is ambiguous |
+| Standby capacity | EKS nodes/pods, IPs, quotas, ALB targets and dependencies meet minimum service capacity | Tier 0 capacity or network path not ready |
+| Security | KMS decrypt, secrets, certificates and workload identity work in standby | Any required key/secret access is unverified |
+| Routing | ARC safety rules and target health validated; old writer fenced | Safety rule cannot prove a single active writer |
+| Business validation | Login, catalogue, cart, checkout, payment sandbox/approved test, order confirmation | Any critical journey fails |
+
+#### Recovery exercise schedule
+
+| Frequency | Exercise | Minimum scope |
+|---|---|---|
+| Weekly | Automated restore smoke | Restore one rotating critical dataset to isolated environment; schema and application read check |
+| Monthly | Data service restore | Aurora PITR/snapshot, DynamoDB PITR, S3 version recovery, OpenSearch snapshot restore |
+| Quarterly | Regional failover game day | EKS warm standby, Aurora promotion, DynamoDB writer transfer, MSK replay, secrets/KMS, edge routing and synthetic checkout |
+| Semiannual | Backup-vault compromise scenario | Prove production roles cannot delete/shorten retention; recover using isolated backup administration |
+| Annually | Full business continuity rehearsal | End-to-end service and people/process exercise including customer communications, payment reconciliation and failback |
+
+Rotate the specific dataset/service each week so that every Tier 0/1 data domain is restored at least monthly. If a restore test fails, open a P0/P1 issue and repeat after remediation; do not mark the backup control green because the backup job succeeded.
+
+#### Recovery evidence record
+
+~~~yaml
+exercise:
+  id: DR-REPLACE-YYYY-NNN
+  scenario: regional-failover
+  environment: isolated-recovery
+  primary_region: us-east-1
+  recovery_region: us-west-2
+  started_at_utc: REPLACE
+  declared_at_utc: REPLACE
+  service_restored_at_utc: REPLACE
+  approved_by:
+    incident_commander: REPLACE
+    data_owner: REPLACE
+    security_owner: REPLACE
+  recovery_points:
+    aurora: REPLACE_SNAPSHOT_OR_PITR_TIMESTAMP
+    dynamodb: REPLACE_PITR_TIMESTAMP
+    s3_manifest: REPLACE_OBJECT_VERSION_OR_MANIFEST
+    opensearch: REPLACE_SNAPSHOT
+  measured:
+    rpo_seconds: REPLACE
+    rto_seconds: REPLACE
+    duplicate_events: REPLACE
+    missing_events: REPLACE
+  integrity_checks:
+    schema: pass-or-fail
+    critical_business_invariants: pass-or-fail
+    payment_reconciliation: pass-or-fail
+    synthetic_journey: pass-or-fail
+  deviations: []
+  corrective_actions:
+    - owner: REPLACE
+      due_date: REPLACE
+      tracking_reference: REPLACE
+~~~
+
+The YAML above is an evidence template, not a generated test result. Keep real timestamps and evidence references in the restricted evidence system, not in a public repository.
+
 **Validation boundary:** defects above were identified by comparing guide code/interfaces with pinned module/provider documentation and the source blueprint. No Terraform validation, Helm lint, Kubernetes schema validation, AWS API call, deployment, plan or apply was executed. Continue to label examples unvalidated until those checks run in a controlled non-production environment.
+
+---
+
+## 26. End-to-end orders service — from source commit to observed production
+
+This worked example connects the platform pieces into one vertical slice. It uses a fictional `orders` service because orders are a Tier 0 business capability in the blueprint. The example is intentionally one service, not an attempt to write all 45 microservices.
+
+**What this section proves:** how a developer change becomes an immutable image, how that image is promoted through Git, how Argo CD reconciles the desired state into EKS, how traffic reaches the pod, how the service accesses data, and how an operator detects and rolls back a bad release.
+
+**What it does not prove:** that these files exist in the current repository, that the code has been built, or that AWS resources have been deployed. All code below is illustrative and requires version/schema validation. No real payment-card data is used; the payments gateway remains a separate account and trust boundary.
+
+### 26.1 First understand the moving parts
+
+| Part | Responsibility | Analogy |
+|---|---|---|
+| Application source | Implements the orders API and business rules | The recipe |
+| Dockerfile | Packages the application and runtime | The sealed lunchbox |
+| ECR | Stores immutable built images | The approved warehouse |
+| GitHub Actions | Tests and builds the image, then publishes its digest | The factory quality line |
+| Helm chart | Describes Kubernetes objects and configurable values | The deployment template |
+| GitOps repository | Records the exact image digest and desired configuration | The approved order sheet |
+| Argo CD | Compares Git desired state with the cluster and reconciles differences | The supervisor |
+| EKS/Kubernetes | Schedules and runs the pods | The operating environment |
+| ALB/Ingress | Routes approved HTTP traffic to ready pods | The reception desk |
+| AMP/Grafana/OTel | Shows whether the service is healthy and where latency occurs | The instrument panel |
+
+The source repository and GitOps repository are deliberately separate. Application developers change application code. A protected promotion workflow changes the GitOps repository to point to the exact image digest that passed tests and approvals.
+
+### 26.2 Request flow
+
+```mermaid
+flowchart LR
+  U[Customer] --> CF[CloudFront + WAF]
+  CF --> ALB[Private ALB]
+  ALB --> ING[AWS Load Balancer Controller / Ingress]
+  ING --> SVC[Kubernetes Service]
+  SVC --> POD[orders Pods]
+  POD --> DB[(Orders Aurora context)]
+  POD --> KAFKA[MSK order events]
+  POD --> OTEL[OpenTelemetry]
+  OTEL --> AMP[AMP metrics]
+  OTEL --> TEMPO[Tempo traces]
+  OTEL --> LOGS[Approved log pipeline]
+```
+
+The diagram is logical. The private ALB and CloudFront VPC-origin security contract is defined in Section 25. Payments processor calls are not drawn as a direct database connection: the orders service calls the approved payments API boundary, and the payments service owns the processor integration.
+
+### 26.3 Example repository layout
+
+```text
+orders-service/
+  app/
+    main.py
+  tests/
+    test_health.py
+  requirements.txt
+  requirements-dev.txt
+  Dockerfile
+  .dockerignore
+  .github/
+    workflows/
+      ci.yaml
+
+platform-gitops/
+  apps/
+    orders/
+      base/
+        Chart.yaml
+        values.yaml
+        templates/
+          deployment.yaml
+          service.yaml
+          serviceaccount.yaml
+          pdb.yaml
+          hpa.yaml
+      environments/
+        prod-use1/
+          values.yaml
+          application.yaml
+```
+
+Do not confuse this illustrative service repository with the current documentation repository. The folders above are the files a future implementation repository would create.
+
+### 26.4 Build a tiny service before adding platform features
+
+**File: `app/main.py` — complete minimal teaching example.**
+
+```python
+from fastapi import FastAPI
+from pydantic import BaseModel
+import os
+
+app = FastAPI(title="Meridian Orders API")
+
+class OrderRequest(BaseModel):
+    customer_id: str
+    sku: str
+    quantity: int
+
+@app.get("/health/live")
+def live():
+    return {"status": "alive"}
+
+@app.get("/health/ready")
+def ready():
+    # In a real service, check required dependencies with a short timeout.
+    # Do not make liveness depend on the database: that can cause restart loops.
+    return {"status": "ready"}
+
+@app.post("/orders")
+def create_order(order: OrderRequest):
+    # Teaching stub only. Real code must validate inventory, idempotency,
+    # pricing, authorization and transaction boundaries.
+    return {
+        "status": "accepted",
+        "customer_id": order.customer_id,
+        "sku": order.sku,
+        "quantity": order.quantity,
+        "environment": os.getenv("APP_ENV", "local")
+    }
+```
+
+Line-by-line concepts:
+
+- `FastAPI` creates the HTTP application and maps Python functions to API routes.
+- `OrderRequest` describes the expected request body. Pydantic rejects malformed input types.
+- `/health/live` answers whether the process is alive. Kubernetes uses it to decide whether a container should be restarted.
+- `/health/ready` answers whether the process is ready to receive traffic. A production implementation checks required dependencies without hanging.
+- `/orders` is only a teaching stub. It does not write an order, reserve inventory, charge a customer or publish an event. Those business operations require a transaction/idempotency design and integration tests before this is a real service.
+
+**File: `requirements.txt`**
+
+```text
+fastapi==0.115.12
+uvicorn[standard]==0.34.0
+```
+
+**File: `requirements-dev.txt`**
+
+```text
+-r requirements.txt
+pytest==8.3.5
+httpx==0.28.1
+```
+
+These pins are illustrative, not a current approved dependency lock. A real repository should use a generated lock with hashes, dependency review and an approved update cadence.
+
+**File: `tests/test_health.py`**
+
+```python
+from fastapi.testclient import TestClient
+from app.main import app
+
+client = TestClient(app)
+
+def test_liveness():
+    response = client.get("/health/live")
+    assert response.status_code == 200
+    assert response.json()["status"] == "alive"
+
+def test_readiness():
+    response = client.get("/health/ready")
+    assert response.status_code == 200
+
+def test_order_request_shape():
+    response = client.post(
+        "/orders",
+        json={"customer_id": "customer-demo", "sku": "SKU-100", "quantity": 2},
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "accepted"
+```
+
+Run locally from the service repository:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+pytest -q
+uvicorn app.main:app --host 127.0.0.1 --port 8080
+```
+
+Expected result: three tests pass; the local API listens on port 8080. These commands create a local Python virtual environment only. They do not contact AWS.
+
+### 26.5 Package the application into a container
+
+A container image packages the application and its runtime dependencies. The image is built once, identified by a digest and promoted unchanged. Do not rebuild a different image for production after testing the same source in dev.
+
+**File: `Dockerfile` — complete illustrative multi-stage pattern.**
+
+```dockerfile
+FROM python:3.12-slim AS builder
+WORKDIR /build
+COPY requirements.txt .
+RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt
+
+FROM python:3.12-slim AS runtime
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+WORKDIR /app
+RUN addgroup --system app && adduser --system --ingroup app app
+COPY --from=builder /wheels /wheels
+COPY requirements.txt .
+RUN pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt \
+    && rm -rf /wheels
+COPY app/ ./app/
+USER app
+EXPOSE 8080
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+```
+
+The builder stage downloads/builds wheels; the runtime stage contains only the runtime dependencies and application. Running as a non-root user reduces the impact of a process compromise. Production hardening should also pin the base image by digest, scan it, generate an SBOM, verify provenance, set a read-only root filesystem where compatible, drop Linux capabilities and apply CPU/memory limits.
+
+**File: `.dockerignore`**
+
+```text
+.git
+.venv
+__pycache__
+.pytest_cache
+.env
+*.pem
+*.key
+```
+
+Local build/test commands:
+
+```bash
+docker build -t orders:local .
+docker run --rm -p 8080:8080 orders:local
+curl -fsS http://127.0.0.1:8080/health/ready
+```
+
+Expected result: Docker builds the image and curl returns a small JSON readiness response. Never include `.env`, credentials, private keys or local test data in the image.
+
+### 26.6 CI: test, scan, publish and record the digest
+
+CI should run on a pull request without AWS credentials. Publishing is a separate protected job that receives an OIDC token and assumes only the ECR publisher role. The production promotion role is separate again.
+
+**Pipeline sequence**
+
+1. Check out the exact commit.
+2. Install the pinned language toolchain and dependencies.
+3. Run unit tests and linting.
+4. Scan dependencies and source for known vulnerabilities/secrets.
+5. Build the image.
+6. Generate an SBOM and scan the image.
+7. Assume the non-production ECR publishing role through GitHub OIDC.
+8. Push an immutable commit tag to ECR and capture the returned image digest.
+9. Sign/attest the digest and store verification evidence.
+10. Open a promotion PR to the GitOps repository with the digest, not a mutable tag.
+
+**File: `.github/workflows/ci.yaml` — workflow outline, not drop-in production YAML.**
+
+```yaml
+name: orders-ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@REVIEWED_FULL_COMMIT_SHA
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@REVIEWED_FULL_COMMIT_SHA
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+      # Add pinned lint, secret, dependency and SAST tools.
+
+  image:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test]
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@REVIEWED_FULL_COMMIT_SHA
+        with:
+          persist-credentials: false
+      # Add pinned Docker build, SBOM, scan, OIDC login and ECR push steps.
+      # Capture and publish the immutable sha256 digest as a build artifact.
+      # Sign/attest the digest before any GitOps promotion is opened.
+```
+
+This deliberately leaves registry login/push and signing steps as explicit additions because they depend on the selected immutable actions, ECR account ownership, role ARNs, signing identity and provenance format. Do not copy placeholder action references into a live workflow. The trust policy must bind the exact repository and protected environment, as described in Section 9.
+
+**Digest versus tag:** `orders:main` can point to different images tomorrow. `orders@sha256:...` identifies one exact image. GitOps should deploy the digest produced by the successful CI run and verified by the admission policy.
+
+### 26.7 Deploy the service through Helm and GitOps
+
+Helm packages Kubernetes resources into a reusable chart. The chart is the template; the environment values file supplies settings for a particular cluster. GitOps stores the chart version/configuration and exact image digest that Argo CD should reconcile.
+
+**File: `charts/orders/values.yaml` — base defaults.**
+
+```yaml
+replicaCount: 3
+
+image:
+  repository: ACCOUNT.dkr.ecr.us-east-1.amazonaws.com/orders
+  digest: "sha256:REPLACE_WITH_VERIFIED_DIGEST"
+
+service:
+  port: 8080
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+serviceAccount:
+  create: true
+  name: orders
+
+podDisruptionBudget:
+  minAvailable: 2
+
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 30
+  targetCPUUtilizationPercentage: 65
+```
+
+The values above are a starting point, not capacity sizing. Meridian's 10M-user and 18,000-request/second design envelope must be validated with service-specific load tests, database connection budgets, pod density, IP capacity and node scale-up timing. A single service's replicas cannot be derived from the company-wide pod count.
+
+**File: `charts/orders/templates/deployment.yaml` — essential workload contract.**
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: orders
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: orders
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: orders
+          image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
+          ports:
+            - name: http
+              containerPort: 8080
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+```
+
+The Kubernetes API token is disabled because this service does not need to call the Kubernetes API. AWS Pod Identity uses its own projected identity token path and still requires the Pod Identity Agent, association and supported SDK; validate this exact image/runtime combination before rollout.
+
+**File: `charts/orders/templates/service.yaml`**
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: orders
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+```
+
+**File: `charts/orders/templates/pdb.yaml`**
+
+```yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: orders
+spec:
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: orders
+```
+
+**File: `charts/orders/templates/hpa.yaml`**
+
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: orders
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: orders
+  minReplicas: {{ .Values.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.autoscaling.targetCPUUtilizationPercentage }}
+```
+
+The chart also needs a ServiceAccount template, NetworkPolicy, ingress/target-group contract and environment-specific configuration. Do not add database passwords to Helm values or Git. Use Secrets Manager plus the approved External Secrets integration or another reviewed secret-delivery pattern. IAM permissions belong to the service's Pod Identity role, not the node role.
+
+#### Complete the workload identity, network and ingress contract
+
+The earlier Deployment is not yet a complete application release. Kubernetes needs to know which service account the pod runs as, which AWS role that identity maps to, which network conversations are allowed, and how the load balancer sends traffic to the Service.
+
+**Step 1 — create a dedicated Kubernetes ServiceAccount**
+
+File: `charts/orders/templates/serviceaccount.yaml`
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.serviceAccount.name }}
+  namespace: {{ .Release.Namespace }}
+automountServiceAccountToken: false
+```
+
+A ServiceAccount is the Kubernetes identity assigned to the pod. It is not automatically an AWS identity. With EKS Pod Identity, an association outside the chart maps the cluster, namespace and ServiceAccount name to an IAM role. Do not put an IAM access key or secret in this YAML.
+
+**Step 2 — create the IAM role trust relationship**
+
+The IAM role trust policy must trust the EKS Pod Identity service principal and allow only the required session actions. This is a partial policy pattern; add the account's permission boundary, organization conditions and role path according to the identity standard.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowEksPodIdentity",
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "pods.eks.amazonaws.com"
+      },
+      "Action": [
+        "sts:AssumeRole",
+        "sts:TagSession"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:SourceOrgId": "o-REPLACE_WITH_ORG_ID",
+          "aws:RequestTag/kubernetes-namespace": "orders",
+          "aws:RequestTag/kubernetes-service-account": "orders"
+        }
+      }
+    }
+  ]
+}
+```
+
+For a multi-account organization, add the confused-deputy protection condition `aws:SourceOrgId` using the actual AWS Organizations ID. The example below also constrains the EKS session tags to the `orders` namespace and ServiceAccount. Replace the organization placeholder; do not remove these conditions without a reviewed security decision. AWS documents these condition keys for restricting which namespace and ServiceAccount can use a Pod Identity role. <https://docs.aws.amazon.com/eks/latest/userguide/pod-id-role.html>
+
+The role's permissions policy is separate from its trust policy:
+
+- The **trust policy** answers: which identity service may assume this role?
+- The **permissions policy** answers: what may a pod using this role do?
+
+For example, if the service reads one database credential from Secrets Manager, grant `secretsmanager:GetSecretValue` on that one secret ARN and only the required KMS decrypt permission on the key protecting it. If the service uses IAM database authentication, grant `rds-db:connect` only on the exact database user resource ARN. Do not grant broad `secretsmanager:*`, `rds:*` or `kms:*` permissions.
+
+**Step 3 — associate the role with the EKS ServiceAccount**
+
+File: `infra-live/prod-apps/us-east-1/20-eks-addons/pod-identity.tf`
+
+```hcl
+resource "aws_eks_pod_identity_association" "orders" {
+  cluster_name    = var.cluster_name
+  namespace       = "orders"
+  service_account = "orders"
+  role_arn        = aws_iam_role.orders_pod_identity.arn
+}
+```
+
+This is an illustrative association; `aws_iam_role.orders_pod_identity` must be defined with the trust and least-privilege policies above. The EKS Pod Identity Agent add-on must be installed and healthy on the cluster, and the AWS SDK in the container must support the Pod Identity credential provider. The pod does not receive AWS permissions merely because the Terraform association exists: verify the agent, association, trust policy, role permissions and SDK behavior together.
+
+**Step 4 — define a default-deny network policy**
+
+A NetworkPolicy is a pod-level traffic policy. The following pattern denies all ingress and egress by default for pods selected by the policy. Add narrowly scoped allow policies for the actual ingress-controller namespace, DNS resolver and approved database/message endpoints.
+
+File: `charts/orders/templates/networkpolicy-default-deny.yaml`
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: orders-default-deny
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: orders
+  policyTypes:
+    - Ingress
+    - Egress
+```
+
+A second policy must permit only the required flows. For example, DNS egress needs UDP and TCP port 53 to the cluster DNS pods; ingress needs the application port from the approved ingress-controller pods; database and MSK egress need the exact destination ranges and ports approved by the network design. Do not copy a broad `0.0.0.0/0` egress rule as a shortcut.
+
+**Important EKS distinction:** Kubernetes NetworkPolicy objects have no effect unless the cluster's network implementation enforces them. Confirm the selected AWS VPC CNI network-policy feature or approved policy engine, its version and enforcement mode. Also test how policy enforcement interacts with security groups for pods, node security groups, DNS and cross-VPC destinations. A YAML object existing in the API is not proof that packets are blocked.
+
+**Step 5 — expose the Service through the AWS Load Balancer Controller**
+
+The Service remains `ClusterIP`; the Ingress asks the AWS Load Balancer Controller to provision/configure an ALB. The ALB should be internal for this private-origin pattern. The certificate ARN, subnet discovery tags and security-group contract must be supplied by the approved regional-origin stack.
+
+File: `charts/orders/templates/ingress.yaml`
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: orders
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internal
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/backend-protocol: HTTP
+    alb.ingress.kubernetes.io/healthcheck-path: /health/ready
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
+    alb.ingress.kubernetes.io/certificate-arn: REPLACE_WITH_REGIONAL_CERTIFICATE_ARN
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+spec:
+  ingressClassName: alb
+  rules:
+    - host: orders.internal.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: orders
+                port:
+                  number: 8080
+```
+
+This Ingress is an illustrative regional ALB origin, not the complete CloudFront configuration. The regional-origin layer must constrain inbound traffic to the approved CloudFront VPC-origin path (or another explicitly approved caller), and the ALB security group must not become broadly reachable from the VPC. The ALB controller's IAM role, subnet discovery, target health, listener policy, TLS policy, access logs and deletion protection must also be configured and tested. CloudFront VPC origin and the viewer-facing global edge are configured in the global-edge stack, not by this Ingress alone.
+
+**Step 6 — add scheduling and disruption controls**
+
+For a production service, replicas should spread across Availability Zones and nodes. Add topology spread constraints and a termination grace period to the Deployment pod spec:
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 45
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: DoNotSchedule
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: orders
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: orders
+```
+
+These fields belong under `Deployment.spec.template.spec` alongside `serviceAccountName` and `containers`. The cluster must have enough eligible nodes and zones to satisfy the constraints; otherwise pods can remain Pending. Test node-drain behavior and graceful request shutdown before setting a strict disruption budget.
+
+#### Step-by-step chart validation
+
+Run these from the directory containing the Helm chart, using the pinned Helm and Kubernetes versions:
+
+```bash
+helm lint charts/orders
+helm template orders charts/orders \
+  --namespace orders \
+  --set image.repository=123456789012.dkr.ecr.us-east-1.amazonaws.com/orders \
+  --set image.digest=sha256:REPLACE_WITH_A_TEST_DIGEST
+```
+
+Expected result: lint reports no chart errors and template renders Kubernetes YAML. A placeholder digest may render but is not a deployable image. Next, validate the rendered manifests against the target Kubernetes API version and installed CRDs in CI. Then test the chart in a disposable non-production cluster.
+
+Common symptoms:
+
+| Symptom | Likely cause | First checks |
+|---|---|---|
+| Pod is `ImagePullBackOff` | Wrong image URI/digest or ECR pull path/permissions | Image exists in the target Region; node or image-pull identity has ECR pull access |
+| Pod is `Pending` | Insufficient CPU/memory, AZ spread constraint or IP capacity | Pod events, node allocatable capacity, subnet free IPs and topology |
+| Pod is `CrashLoopBackOff` | Process exits, config missing or read-only filesystem incompatibility | Previous container logs, exit code, mounted paths and startup behavior |
+| Pod is Ready but ALB target is unhealthy | Health path/port mismatch or security-group path blocked | Target group health reason, readiness endpoint and ALB-to-pod path |
+| Pod cannot read a secret | Pod Identity agent/association/trust/permissions/SDK issue | Agent pods, association, role trust, CloudTrail denial and SDK credential chain |
+| DNS works but database connection fails | Route, SG, TLS, authentication or NetworkPolicy issue | DNS answer, route tables, SG/NACL, policy counters and database auth logs |
+
+Do not resolve these symptoms by granting cluster-admin, attaching AdministratorAccess to the node role or opening all egress. Diagnose the failed layer and grant only the permission or route the service requires.
+
+#### Database and event access
+
+The production `orders` service should access only its own Aurora orders context and the approved MSK topics. The network path is private; the database security group permits the service's approved source security group on the database port. IAM/database authentication, TLS, connection pooling, schema migration and secret rotation are separate controls.
+
+The service should use an idempotency key for order creation and an outbox/transactional publishing pattern so a committed order and its event cannot silently diverge. This sample API does not implement those controls; they are a required business-logic increment before any real customer traffic.
+
+### 26.8 Register the app with Argo CD
+
+A GitOps Application tells Argo CD which Git path contains the desired configuration and which registered cluster/namespace is the destination.
+
+**File: `platform-gitops/apps/orders/environments/prod-use1/application.yaml` — illustrative Application.**
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: orders-prod-use1
+  namespace: argocd-prod
+spec:
+  project: prod-apps
+  source:
+    repoURL: https://github.com/meridian-org/platform-gitops.git
+    targetRevision: main
+    path: apps/orders/base
+    helm:
+      valueFiles:
+        - environments/prod-use1/values.yaml
+  destination:
+    name: prod-apps-use1
+    namespace: orders
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - CreateNamespace=true
+```
+
+The target cluster must already be registered with the production Argo hub and constrained by the AppProject. The hub's private network path, cluster credentials/access entry and RBAC must be tested before this Application can sync. For production, protect the GitOps branch and require a reviewed promotion PR. Keep prune disabled until deletion behavior and resource ownership have been tested.
+
+### 26.9 Release sequence and rollback
+
+| Stage | Action | Gate |
+|---|---|---|
+| Pull request | Run tests, lint, security and policy checks | All required checks pass |
+| Merge to main | Build, scan, sign and publish image | Immutable ECR digest and provenance exist |
+| Dev | GitOps PR updates dev digest | Smoke tests pass |
+| Staging | Promote the same digest | Integration, migration and rollback tests pass |
+| Production primary | Approved PR changes prod-use1 digest | Canary health and SLO analysis pass |
+| Production bake | Observe error, latency, saturation and business metrics | No error-budget burn beyond agreed thresholds |
+| DR Region | Promote the same verified digest after primary bake | DR readiness and data compatibility pass |
+
+A rollback is a Git change that restores the last known-good digest and compatible configuration. Argo CD then reconciles the cluster back to that declared version. Do not use a manual `kubectl set image` as the normal release path; it creates drift and Argo may revert it. Database changes must use expand/contract migrations so application rollback remains possible.
+
+### 26.10 Observe the service
+
+At minimum, the orders service should expose:
+
+- **Metrics:** request count, error count, request duration histogram, in-flight requests, process saturation, dependency latency, database pool usage and queue publish failures.
+- **Logs:** structured JSON with timestamp, severity, service, environment, trace ID and request ID. Never log credentials, payment data or unnecessary personal data.
+- **Traces:** inbound HTTP span plus child spans for Aurora, MSK and downstream service calls. Propagate W3C trace context.
+- **Business signals:** accepted orders, rejected orders, idempotency conflicts, order-to-event delay and synthetic checkout success.
+
+Example SLI definitions:
+
+```text
+Availability SLI = successful eligible order API requests / all eligible order API requests
+Latency SLI      = eligible order API requests completed within 1.5 seconds / all eligible requests
+```
+
+The blueprint's Tier 0 target is 99.95% availability and 1.5-second p99 latency for the money path. Agree exact request eligibility, maintenance treatment and measurement window before publishing an SLO. A pod being Ready does not prove that checkout works.
+
+### 26.11 Failure drills and acceptance
+
+| Failure injected in a controlled test | Expected behavior | Evidence to retain |
+|---|---|---|
+| Invalid request body | API rejects request without creating an order | Test output and application log |
+| Pod process exits | Kubernetes restarts/replaces it; Service sends traffic only to ready pods | Pod events and synthetic check |
+| One pod becomes unready | Traffic drains from that pod; remaining replicas serve requests | EndpointSlice and request success |
+| New image fails readiness | Canary does not receive promotion; rollout pauses/aborts | Rollout status and AnalysisRun |
+| Error rate rises after promotion | Rollback PR restores prior digest; Argo reconciles | Git history, rollout and SLO graph |
+| Argo hub unavailable | Existing pods continue serving; deployments pause | Synthetic check and Argo recovery record |
+| Aurora connection unavailable | Service fails safely, applies bounded retries/circuit breaker; no duplicate order | Dependency metrics and idempotency test |
+| MSK publish delayed | Outbox remains retryable; order/event reconciliation catches lag | Outbox age and consumer-lag dashboard |
+| Management-to-spoke route removed | Argo marks target unreachable; workload traffic continues | Route/Resolver evidence and Argo status |
+
+**Completion checklist**
+
+- [ ] The service API contract and business invariants are reviewed.
+- [ ] Unit, integration and negative tests pass.
+- [ ] Container runs as non-root and has no embedded secrets.
+- [ ] Image is scanned, has an SBOM, is signed and has verifiable provenance.
+- [ ] ECR digest is immutable and promotion uses the digest.
+- [ ] Pod Identity role is least-privilege and tested with a denied-action case.
+- [ ] Network policy and database security-group path are approved.
+- [ ] Helm templates render against pinned Kubernetes APIs.
+- [ ] Argo AppProject limits repository, destination and resource permissions.
+- [ ] Canary analysis and rollback are tested with both success and failure.
+- [ ] Metrics, logs, traces, SLOs, dashboards and alerts are reviewed.
+- [ ] Backup, restore, DR and ownership runbooks are linked.
+- [ ] Production acceptance evidence is approved by service, platform, security and operations owners.
+
+**Do not call this example production-ready when the checklist is merely written.** The sample endpoint is intentionally a stub. A real orders service needs transaction semantics, inventory reservation, payment orchestration, idempotency, authorization, schema migration, data retention, load tests and PCI-boundary review before release.
+
+---
+
