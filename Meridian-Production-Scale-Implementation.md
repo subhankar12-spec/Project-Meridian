@@ -1411,17 +1411,18 @@ done
 
 # Validate every account against the Meridian request contract.
 jq -e '
-  def nonempty_string:
-    (type == "string") and (length > 0);
+  . as $manifest
+  | def nonempty_string:
+      (type == "string") and (length > 0);
 
-  all(.accounts[];
+  all($manifest.accounts[];
     (.module_name | nonempty_string) and
     (.account_email | test("^[^@[:space:]]+@example\\.invalid$")) and
     (.account_name | test("^meridian-[a-z0-9-]{3,40}$")) and
     (.organizational_unit as $ou
-      | (.approved_organizational_units | index($ou)) != null) and
+      | ($manifest.approved_organizational_units | index($ou)) != null) and
     (.customization as $custom
-      | (.approved_customizations | index($custom)) != null) and
+      | ($manifest.approved_customizations | index($custom)) != null) and
     (.owner | nonempty_string) and
     (.cost_center | test("^cc-[0-9]{4}$")) and
     (.data_classification as $class
