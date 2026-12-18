@@ -1483,3 +1483,12 @@ The following AWS documentation should be checked against the actual engine/prov
 **Next roadmap action:** **Phase 7 – Containerisation**.
 
 The roadmap remains exactly 18 phases, Phase 0 through Phase 17. No Phase 18 is introduced.
+
+
+## Service/database catalogue reconciliation
+
+The detailed Aurora workload table in this chapter lists five workload clusters (orders, inventory, catalogue, identity and payments), while the source blueprint summary refers to four. The five-cluster detailed inventory is the more explicit workload-level description, but it is **not a final approved provisioning decision**. Keep the related ADR proposed until the architecture owner records whether the final topology is four or five clusters and identifies any intentionally combined bounded contexts. Payments isolation must not be weakened to resolve a count discrepancy.
+
+Phase 17 adds a `wishlist` service with its own Aurora PostgreSQL schema/database boundary. Wishlist is not currently represented in the Aurora workload inventory above. Before implementation, decide whether it receives a dedicated cluster, an explicitly shared cluster with documented isolation, or another approved persistence pattern. Record the cluster/account owner, schema ownership, connection-pool budget, encryption, backup, restore and recovery objectives.
+
+Maintain one service-to-data catalogue with service, bounded context, authoritative datastore, account/Region, schema or table ownership, event contracts, data classification, backup policy, RPO/RTO and migration owner. No service may assume another service's database is an integration API.
