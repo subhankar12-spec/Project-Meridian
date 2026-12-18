@@ -4093,3 +4093,398 @@ It can be called **production-ready** only after the actual environment has been
 ### 24.7 Audit conclusion
 
 The guide is now a substantial end-to-end production-scale reference, but it is not an installer and should not be represented as production-ready. Close the P0 gaps in order, then validate the complete delivery path in a non-production AWS environment. Do not add more broad architecture prose until missing controls have concrete configuration, ownership and test evidence.
+
+
+---
+
+## 25. Technical validation increment — edge, schema corrections and execution gates
+
+**Scope:** Cross-section consistency review and implementation closure for the first P0 gaps. This remains a no-deploy reference. Provider schemas were compared with pinned documentation, but no Terraform init/validate, Helm lint, Kubernetes schema check, AWS API call, plan or apply was executed.
+
+### 25.1 Findings corrected
+
+| Finding | Risk | Correction |
+|---|---|---|
+| EKS module 21.29.0 used the wrong encryption input name | Terraform module input mismatch | Use encryption_config for module 21.29.0 |
+| Earlier EKS example used v20 argument names while the main example used v21 | Conflicting implementation contracts | Align both examples to v21.29.0 names |
+| Karpenter EC2NodeClass selected a custom AMI ID without amiFamily | Karpenter cannot infer Bottlerocket bootstrap behavior | Set amiFamily: Bottlerocket and validate AMI compatibility |
+| Karpenter discovery tags differed from VPC tags | Karpenter may find no eligible subnet/security group | Normalize apps primary discovery tag to prod-apps-use1 |
+| Pod Identity trust was not scoped to the service identity | Role could be reused by an unintended association | Require exact cluster ARN, namespace and service-account request tags |
+| Rollout analysis queried a canary hash that was never passed | AnalysisRun can fail or query no canary series | Declare canary-hash and pass podTemplateHashValue: Latest |
+| AWS-only workload enabled the default Kubernetes API token | Unnecessary token exposure | Disable automountServiceAccountToken; Pod Identity uses its own token path |
+| TGW design put payments, data and apps in one production route table | Documented trust boundaries were not reflected in routing | Split route domains and require explicit routes plus firewall, SG and application authorization |
+
+EKS Pod Identity still requires the Pod Identity Agent add-on, a supported AWS SDK, the association and a restricted IAM trust policy. Disabling the ordinary Kubernetes API token does not disable the Pod Identity token path. Verify the exact SDK and workload image before rollout.
+
+### 25.2 Edge architecture and ownership
+
+The blueprint request path is:
+
+Route 53 → CloudFront → AWS WAF + Shield Advanced → CloudFront VPC origin → internal ALB → AWS Load Balancer Controller (IP targets) → ready Pods.
+
+The ALB must be internal and in private subnets. CloudFront VPC origins create a service-managed network interface and security group. Do not edit that service-managed security group; add the required inbound reference on the ALB's own security group after the VPC origin is created.
+
+Keep edge resources in the account that owns the relevant origin unless cross-account VPC-origin support, sharing and security ownership have been explicitly verified. The payments origin remains in the payments account and PCI boundary; do not silently route it through an apps-account ALB.
+
+CloudFront VPC-origin prerequisites:
+- The origin ALB must already be active and in private subnets.
+- The VPC must have an internet gateway attached; private origin subnet routes do not need to send origin traffic through it.
+- Keep at least one free IPv4 address in each subnet used by VPC-origin service-managed ENIs.
+- Permit only the CloudFront VPC-origin service-managed security group to reach the ALB listener.
+- Use HTTPS from CloudFront to the ALB, TLS 1.2 or later, an ACM certificate in the ALB Region, deletion protection and access logs.
+- VPC origin does not replace application authentication, authorization or request validation.
+
+### 25.3 CloudFront-scope WAF provider and initial observe policy
+
+CloudFront-scope WAF resources must use the us-east-1 provider. New rules start in count mode; move to enforcement only after a representative traffic window and false-positive review.
+
+~~~hcl
+provider "aws" {
+  region = var.workload_region
+}
+
+provider "aws" {
+  alias  = "cloudfront"
+  region = "us-east-1"
+}
+
+resource "aws_wafv2_web_acl" "edge" {
+  provider = aws.cloudfront
+  name     = "meridian-edge"
+  scope    = "CLOUDFRONT"
+
+  default_action {
+    allow {}
+  }
+
+  rule {
+    name     = "login-rate-limit"
+    priority = 10
+
+    action {
+      count {}
+    }
+
+    statement {
+      rate_based_statement {
+        limit                 = 300
+        evaluation_window_sec = 300
+        aggregate_key_type    = "IP"
+
+        scope_down_statement {
+          byte_match_statement {
+            search_string         = "/api/v1/auth/login"
+            positional_constraint = "STARTS_WITH"
+
+            field_to_match {
+              uri_path {}
+            }
+
+            text_transformation {
+              priority = 0
+              type     = "NONE"
+            }
+          }
+        }
+      }
+    }
+
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "login-rate-limit"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  rule {
+    name     = "aws-managed-common"
+    priority = 100
+
+    override_action {
+      count {}
+    }
+
+    statement {
+      managed_rule_group_statement {
+        name        = "AWSManagedRulesCommonRuleSet"
+        vendor_name = "AWS"
+      }
+    }
+
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "aws-managed-common"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  rule {
+    name     = "aws-managed-known-bad-inputs"
+    priority = 110
+    override_action { count {} }
+
+    statement {
+      managed_rule_group_statement {
+        name        = "AWSManagedRulesKnownBadInputsRuleSet"
+        vendor_name = "AWS"
+      }
+    }
+
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "aws-managed-known-bad-inputs"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  rule {
+    name     = "aws-managed-ip-reputation"
+    priority = 120
+    override_action { count {} }
+
+    statement {
+      managed_rule_group_statement {
+        name        = "AWSManagedRulesAmazonIpReputationList"
+        vendor_name = "AWS"
+      }
+    }
+
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "aws-managed-ip-reputation"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  rule {
+    name     = "aws-managed-sqli"
+    priority = 130
+    override_action { count {} }
+
+    statement {
+      managed_rule_group_statement {
+        name        = "AWSManagedRulesSQLiRuleSet"
+        vendor_name = "AWS"
+      }
+    }
+
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "aws-managed-sqli"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  visibility_config {
+    cloudwatch_metrics_enabled = true
+    metric_name                = "meridian-edge"
+    sampled_requests_enabled   = true
+  }
+
+  tags = var.tags
+}
+~~~
+
+Observe for at least seven representative days. Review sampled requests and full WAF logs, add narrowly scoped exclusions with owners and expiry dates, then move rules from count to enforcement in separate reviewed changes. Add targeted Bot Control only after its scope, pricing and false-positive process are approved. Do not put all checkout traffic behind a newly blocking policy in one change.
+
+### 25.4 Private ALB and CloudFront VPC origin
+
+The ALB, listener, security group and target groups belong to the regional EKS/ingress layer. The distribution and WAF belong to the edge layer. Pass IDs and ARNs between states through reviewed outputs or a platform interface.
+
+~~~hcl
+resource "aws_cloudfront_vpc_origin" "apps_alb" {
+  vpc_origin_endpoint_config {
+    name                   = "meridian-prod-apps-use1-origin"
+    arn                    = var.internal_alb_arn
+    http_port              = 80
+    https_port             = 443
+    origin_protocol_policy = "https-only"
+
+    origin_ssl_protocols {
+      items    = ["TLSv1.2"]
+      quantity = 1
+    }
+  }
+
+  tags = var.tags
+}
+
+data "aws_cloudfront_cache_policy" "caching_disabled" {
+  name = "Managed-CachingDisabled"
+}
+
+data "aws_cloudfront_origin_request_policy" "all_viewer_except_host_header" {
+  name = "Managed-AllViewerExceptHostHeader"
+}
+
+resource "aws_cloudfront_distribution" "apps" {
+  enabled         = true
+  is_ipv6_enabled = true
+  comment         = "Meridian production apps edge"
+  aliases         = [var.api_fqdn]
+
+  origin {
+    domain_name = var.internal_alb_dns_name
+    origin_id   = "prod-apps-private-alb"
+
+    vpc_origin_config {
+      vpc_origin_id            = aws_cloudfront_vpc_origin.apps_alb.id
+      origin_keepalive_timeout = 5
+      origin_read_timeout      = 30
+    }
+  }
+
+  default_cache_behavior {
+    target_origin_id       = "prod-apps-private-alb"
+    viewer_protocol_policy = "redirect-to-https"
+    allowed_methods        = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
+    cached_methods         = ["GET", "HEAD"]
+    compress               = true
+    cache_policy_id          = data.aws_cloudfront_cache_policy.caching_disabled.id
+    origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer_except_host_header.id
+  }
+
+  viewer_certificate {
+    acm_certificate_arn      = var.cloudfront_acm_certificate_arn
+    ssl_support_method       = "sni-only"
+    minimum_protocol_version = "TLSv1.2_2021"
+  }
+
+  web_acl_id   = aws_wafv2_web_acl.edge.arn
+  http_version = "http2and3"
+
+  restrictions {
+    geo_restriction {
+      restriction_type = "none"
+    }
+  }
+
+  tags = var.tags
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+~~~
+
+Implementation notes:
+- WAF ACL is created in us-east-1 and attached by ARN to the distribution.
+- CloudFront viewer certificate must be in us-east-1. ALB origin certificate must be in the ALB Region; these are separate dependencies.
+- Add ordered cache behaviors for versioned static assets and product images only after response headers, cookies, query strings, authorization headers and invalidation rules are reviewed. Never cache authenticated checkout, account, payment or personalized API responses.
+- Add CloudFront logs according to approved data classification and retention. Do not log authorization headers, cookies, PAN or sensitive payloads.
+- Add a response-headers policy for HSTS, content security policy and other application-approved headers.
+- DNS alias records and ARC resources remain separate state dependencies.
+
+### 25.5 Shield Advanced and response ownership
+
+Create explicit Shield protections for the CloudFront distribution and public Route 53 hosted zone.
+
+~~~hcl
+resource "aws_shield_protection" "cloudfront" {
+  name         = "meridian-prod-apps-cloudfront"
+  resource_arn = aws_cloudfront_distribution.apps.arn
+}
+
+resource "aws_shield_protection" "public_zone" {
+  name         = "meridian-public-hosted-zone"
+  resource_arn = var.public_hosted_zone_arn
+}
+~~~
+
+Before enabling, confirm the Shield Advanced subscription and billing owner, 24x7 escalation contacts, DDoS response runbook, protected-resource inventory across both Regions and payments, and current cost estimate. The PDF's monthly price is not a current quote.
+
+### 25.6 Route 53 ARC failover contract
+
+Use ARC routing controls as the operator-controlled regional switch, with safety rules preventing both Regions from being active writers for the same business data. Keep routing-control cluster and data-plane endpoints documented outside the Region whose failure they are intended to survive.
+
+Failover must require:
+1. Incident commander declares failover and records the reason.
+2. Verify Aurora promotion, DynamoDB writer ownership, MSK replication lag/replay, secrets/KMS, certificates, internal ALB health and minimum EKS capacity.
+3. Fence the old primary: disable its routing control and scale Tier 0 writers/consumers to zero or otherwise prove write fencing.
+4. Reconcile in-flight payment authorizations and idempotency.
+5. Enable DR routing only after safety rules and independent health checks pass.
+6. Validate external synthetic checkout/payment journeys before declaring recovery.
+7. Treat failback as a separate approved change after data reconciliation and old-primary rebuild.
+
+A Route 53 health check is not a substitute for ARC safety rules or data-writer fencing. Run quarterly failover and failback exercises; retain timestamps, approvals, measured RTO/RPO, integrity evidence and corrective actions.
+
+### 25.7 Terraform and static validation contract
+
+Pin Terraform, Terragrunt, provider and module versions. A lower-bound provider constraint is not reproducible. The approved pipeline must:
+- run terraform fmt -check -recursive;
+- run terraform init -backend=false and terraform validate for standalone modules;
+- run terragrunt hclfmt --check and a no-apply Terragrunt validation path with mocked dependency outputs where supported;
+- run TFLint with the AWS ruleset and a pinned version;
+- run Checkov or Trivy config plus OPA/Conftest policies;
+- validate YAML/JSON/Helm against pinned Kubernetes, Argo CD, Rollouts, Kyverno and Karpenter CRDs;
+- retain plan JSON and human-readable plan artifacts with commit, actor, role, state key, lockfile hash and approval evidence;
+- require a separate protected apply environment and apply role; PR jobs must not access production apply credentials;
+- run scheduled drift detection as report-only; remediation is a reviewed code change, never automatic apply;
+- test S3 state versioning, KMS access, lock acquisition and state restore.
+
+Example static-only workflow:
+
+~~~yaml
+name: infrastructure-static-validation
+on:
+  pull_request:
+    paths:
+      - "infra-live/**"
+      - "modules/**"
+      - ".terraform.lock.hcl"
+      - ".tflint.hcl"
+      - "policies/**"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@REVIEWED_FULL_COMMIT_SHA
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@REVIEWED_FULL_COMMIT_SHA
+        with:
+          terraform_version: "APPROVED_EXACT_VERSION"
+          terraform_wrapper: false
+      - name: Terraform formatting
+        run: terraform fmt -check -recursive
+      - name: TFLint
+        uses: REVIEWED_TFLINT_ACTION_FULL_COMMIT_SHA
+      - name: Terraform static security
+        uses: REVIEWED_CHECKOV_ACTION_FULL_COMMIT_SHA
+        with:
+          directory: .
+          framework: terraform
+~~~
+
+This is a policy template, not a drop-in workflow. Replace action placeholders only with reviewed immutable commit SHAs, pin runner/tool versions, and validate modules once per module. Terragrunt stacks need a separate job because their dependency graph and generated backend/provider files differ from standalone modules.
+
+### 25.8 Acceptance matrix
+
+| Test | Expected result | Evidence |
+|---|---|---|
+| Provider alias | WAF CLOUDFRONT resources use us-east-1 | Terraform plan/static inspection |
+| WAF observe mode | Managed and rate rules count during observation | WAF sampled requests and logs |
+| False-positive review | Legitimate checkout/login traffic is not blocked | Approved test report and exception register |
+| VPC origin | CloudFront reaches private ALB over TLS 1.2; no public ALB exists | VPC-origin status, ALB scheme/subnets and SG review |
+| Origin isolation | ALB listener accepts only CloudFront VPC-origin service SG | SG inspection and negative reachability test |
+| API caching | Authenticated and payment APIs are not cached | Distribution behavior and response-header test |
+| Shield | CloudFront and public zone are explicitly protected | Shield protection inventory |
+| ARC | Only one Region can be an active writer | Quarterly timed game-day evidence |
+| Pod Identity | Only exact cluster/namespace/service account can assume role | Trust-policy and positive/negative workload tests |
+| Argo Rollouts | Canary hash resolves and query returns only canary samples | AnalysisRun success/failure test |
+| Terraform | Modules validate with pinned toolchain and no backend access | CI artifacts and lockfile hash |
+| TGW isolation | No broad payment or cross-environment path exists | Reachability Analyzer and negative connectivity tests |
+
+### 25.9 Remaining P0 work
+
+1. Kyverno admission policy with cosign signature and provenance verification, audit-to-enforce rollout and revoked-digest test.
+2. Compliance control/evidence register for PCI DSS 4.0, SOC 2 Type II and CCPA/CPRA.
+3. Restore automation and timed DR tests for Aurora, DynamoDB, S3, OpenSearch, MSK, Terraform state and Git.
+4. Exact version lockfile and schema validation across every Terraform module, Helm chart and Kubernetes CRD.
+5. Complete edge logging, DNS/ARC resources, private ALB listener/target-group contract and payments-account edge topology.
+
+**Validation boundary:** defects above were identified by comparing guide code/interfaces with pinned module/provider documentation and the source blueprint. No Terraform validation, Helm lint, Kubernetes schema validation, AWS API call, deployment, plan or apply was executed. Continue to label examples unvalidated until those checks run in a controlled non-production environment.
