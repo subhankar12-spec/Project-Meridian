@@ -407,7 +407,7 @@ flowchart TD
 
 #### Example bootstrap resources
 
-**File: `bootstrap/state-platform/main.tf` — complete illustrative resource pattern.** This omits organization-specific role principals and policy conditions; those must be supplied from the approved account/identity design.
+**File: `bootstrap/state-platform/main.tf` — partial bootstrap pattern.** This is deliberately not a complete apply-ready module: the `state_key` policy document and exact role-specific S3/KMS allow statements are omitted and must be implemented from the approved account/identity design. Terraform validation will fail until those referenced policy documents are added.
 
 ```hcl
 terraform {
