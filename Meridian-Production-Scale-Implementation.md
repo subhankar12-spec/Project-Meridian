@@ -7439,6 +7439,22 @@ The guide can be called a complete **implementation reference** only when:
 
 It can be called **production-ready** only after the actual environment has been deployed, secured, load-tested, audited and operated through successful incident and recovery exercises. This documentation project alone cannot establish that status.
 
+### 24.7.1 Documentation expansion status versus actual engineering completion
+
+The following implementation topics now have substantially expanded walkthroughs in this guide:
+
+| Topic | Documentation now includes | Still required before production |
+|---|---|---|
+| EKS cluster bootstrap | Dependency order, prerequisites, system node group, add-ons, access, Karpenter/GitOps handoff and acceptance record | Terraform modules, provider lockfile, policy checks, disposable EKS integration and production capacity tests |
+| Service delivery | Orders vertical slice, digest promotion, Argo CD/Rollouts and admission-time signature/provenance pattern | Actual workflows, signer identity, exact Kyverno release/CRDs, ECR authentication, negative admission tests and rollout drills |
+| Data platform | Aurora, DynamoDB, Valkey, OpenSearch, MSK, S3, outbox/idempotency, privacy, backup and data acceptance tests | Real modules/schemas, load tests, access tests, migration tests, measured restore/failover and data-owner approval |
+| Observability | OTel gateway pattern, SLI/SLO, alert routing, dashboards, cardinality, incident operations and telemetry failure behavior | Pinned collector deployment, validated exporter configuration, dashboards/rules, paging integration, external synthetics and load tests |
+| FinOps | CUR/Data Exports, S3/Glue/Athena showback, allocation drivers, budgets and cost evidence | Billing pipeline, tag coverage, finance reconciliation, account-specific cost allocation and approved budget thresholds |
+| Compliance | PCI/privacy/SOC 2 evidence register and ownership model | Applicability decisions, control mapping, operating evidence, independent assessment and auditor/QSA review |
+| Disaster recovery | Store-by-store restore, writer fencing, regional failover gates, game-day schedule and evidence template | Restore automation, isolated backup-vault test, measured RPO/RTO, full regional failover/failback and business sign-off |
+
+This distinction is deliberate. The guide is now a much more complete learning and implementation specification; it is not an executable platform repository. A documentation section being complete does not close the corresponding production engineering gate.
+
 ### 24.7 Audit conclusion — historical snapshot
 
 This audit records the guide's status when Section 24 was written. Sections 25 and 26 subsequently add edge implementation patterns and an orders-service vertical slice; therefore, the backlog above must be read together with Section 25.9 and the Section 26 acceptance checklist. Do not treat the historical statements in this section as a claim that later work is absent. Conversely, adding an example does not mean it has passed Terraform, Helm, Kubernetes, AWS integration, security or operational validation.
