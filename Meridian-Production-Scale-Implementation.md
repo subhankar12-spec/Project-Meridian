@@ -2360,7 +2360,7 @@ Illustrative build job contract (the platform team must replace placeholders and
 
 ~~~yaml
 build:
-  if: push-to-protected-main-only
+  if: github.event_name == 'push' && github.ref == 'refs/heads/main'
   needs: [test, security]
   runs-on: [self-hosted, linux, arm64, release-sign]
   permissions:
@@ -2872,7 +2872,7 @@ Live acceptance tests required before production approval (not performed here):
 
 ### 21.19 Primary references
 
-- [GitHub Actions OIDC with AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-hardening-deployments/oidc-in-aws)
+- [GitHub Actions OIDC with AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws)
 - [GitHub OIDC subject claims](https://docs.github.com/en/actions/reference/security/oidc)
 - [AWS IAM role for GitHub OIDC](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_create_for-idp_oidc.html)
 - [Amazon ECR image signing](https://docs.aws.amazon.com/AmazonECR/latest/userguide/image-signing.html)
