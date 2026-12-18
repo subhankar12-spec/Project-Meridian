@@ -729,4 +729,5 @@ The standalone Production Operations chapter is complete for documentation scope
 
 - Meridian Production AWS Platform Blueprint: Section 14 (Operating model), Section 19.8 (Patching and lifecycle), Section 26 (operational roles), Section 27 (run-team procedures), Section 29 (L2 daily routine), Section 31 (tickets, severity, change control and handover), and Section 34 (Ansible for retained VMs).
 - Project chapters: Phases 2, 4–13, especially IAM, Terraform, EKS, CI/CD, GitOps, Observability, HA/DR and FinOps.
-- `Instruction.txt`: official 18-phase roadmap and chapter documentation requirements.
+- `README.md`: repository navigation, scope and documentation roadmap.
+- `Phase-15-End-to-End-Implementation-Roadmap.md`: the 18-phase sequence and end-to-end delivery gates.
