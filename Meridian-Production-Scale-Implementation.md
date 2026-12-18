@@ -1195,7 +1195,7 @@ This direct-resource example shows the relationship between IPAM allocation and 
 
 ~~~hcl
 terraform {
-  required_version = ">= 1.6.1, < 2.0.0"
+  required_version = ">= 1.11.0, < 2.0.0"
   required_providers {
     aws = {
       source  = "hashicorp/aws"
@@ -1905,9 +1905,10 @@ kind: EC2NodeClass
 metadata:
   name: bottlerocket
 spec:
-  amiFamily: Bottlerocket
+  # Pin the approved EKS-optimized Bottlerocket release. Alias selection
+  # resolves an architecture-compatible AMI for the selected instance type.
   amiSelectorTerms:
-    - id: REPLACE_WITH_APPROVED_BOTTLEROCKET_AMI_ID
+    - alias: bottlerocket@REPLACE_WITH_PINNED_RELEASE_VERSION
   role: KarpenterNodeRole-prod-apps-use1
   subnetSelectorTerms:
     - tags:
