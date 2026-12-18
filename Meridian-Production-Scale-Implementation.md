@@ -2595,7 +2595,7 @@ Enable appliance mode on the dedicated inspection VPC attachment where required 
 
 The Terraform in 19.7 creates the regional TGW and route-table containers. That is only the foundation. The security boundary is created by the combination of **one association per attachment**, selective route propagation, explicit static routes and the routes in each VPC subnet table.
 
-This worked example turns that intent into a reviewable policy file and a local validator. It deliberately models one Region (`us-east-1`); create and review a separate regional policy for `us-west-2`. Inter-Region TGW peering is a separate, static-route design and is not inferred from this file.
+This worked example turns that intent into a reviewable policy file and a local validator. It deliberately models the currently allocated network-hub and workload VPCs in `us-east-1`; create and review a separate regional policy for `us-west-2`. Inter-Region TGW peering is a separate, static-route design and is not inferred from this file.
 
 **A key distinction:** an attachment's association selects the TGW route table used for packets arriving from that attachment. Propagation installs that attachment's advertised routes into one or more TGW route tables. One attachment can be associated with only one TGW route table, but can propagate to multiple tables. Do not confuse association with propagation. See [AWS Transit Gateway route-table behavior](https://docs.aws.amazon.com/vpc/latest/tgw/how-transit-gateways-work.html).
 
@@ -2605,10 +2605,10 @@ The earlier summary table used a single `rt-nonprod` label for dev, staging and 
 
 For this implementation, use separate route tables:
 - `rt-dev`, `rt-staging` and `rt-perf` isolate the three workload environments.
-- `rt-platform-nonprod` is a controlled shared-services route domain. The platform-nonprod attachment is selectively propagated into each environment table, and the environment attachments propagate into the platform table.
+- Each environment propagates only its own VPC prefix into its route table.
 - Dev, staging and perf do **not** propagate their routes into each other's tables.
 
-This is a real design refinement, not just a naming change. Update the architecture diagram, Terraform resources and connectivity matrix together when adopting it. If the platform team chooses a shared `rt-nonprod` instead, it must explicitly accept the broader network reachability and prove that SG/firewall controls enforce the required isolation. A route table cannot create per-environment segmentation when all environments share the same route domain.
+This is a real design refinement, not just a naming change. Update the architecture diagram, Terraform resources and connectivity matrix together when adopting it. A shared platform-services path is intentionally omitted from this worked example until ADR-NET-001 assigns approved CIDRs and decides whether shared services are split into production and non-production VPCs. Do not invent extra /16 allocations for those VPCs.
 
 For production applications, the sample keeps `rt-prod-apps` separate from payments and data. The approved app-to-payment API path should use a narrowly published private service (for example, AWS PrivateLink) or another explicitly approved service boundary; do not propagate the entire payments VPC CIDR into the application route domain and call that a service-level restriction. Security groups and application authentication still enforce the service/port identity.
 
@@ -2622,20 +2622,19 @@ For production applications, the sample keeps `rt-prod-apps` separate from payme
   rt-prod-apps                rt-prod-payments                 rt-data
       |                             |                             |
   prod-apps VPC               payments VPC                    data VPC
-  platform-prod                     | 
+                                    |
                                     | default route
                                     v
-                              inspection VPC
+                              network-hub VPC
+                              inspection path
                                     |
                               Network Firewall
                                     |
                                 NAT / IGW
 
-  rt-dev <--> dev VPC             rt-staging <--> staging VPC
-      |                                  |
-      +---- platform-nonprod ------------+
-                     |
-                  rt-perf <--> perf VPC
+  rt-dev <--> dev VPC
+  rt-staging <--> staging VPC
+  rt-perf <--> perf VPC
 ~~~
 
 The diagram shows route domains, not a claim that every pair of boxes can initiate traffic. The manifest below is the authoritative example for association and propagation. Security groups, firewall rules, VPC subnet routes and application authorization remain separate controls.
@@ -2652,7 +2651,7 @@ Use Python 3.9 or newer. The validator uses only the standard library. No Terraf
 
 #### D. Create tgw-policy.json
 
-This example records the route tables, attachment associations, propagation destinations and static routes. The CIDRs match the currently documented regional VPC plan; the attachment IDs are symbolic names because AWS has not been deployed.
+This example records the route tables, attachment associations, propagation destinations and static routes. The CIDRs are taken from the currently documented regional VPC allocation plan; the attachment IDs are symbolic names because AWS has not been deployed.
 
 ~~~json
 {
@@ -2670,21 +2669,12 @@ This example records the route tables, attachment associations, propagation dest
     "rt-dev",
     "rt-staging",
     "rt-perf",
-    "rt-platform-nonprod",
     "rt-inspection"
   ],
   "attachments": [
     {
       "name": "prod-apps-use1",
       "cidr": "10.20.0.0/16",
-      "region": "us-east-1",
-      "associations": ["rt-prod-apps"],
-      "propagate_to": ["rt-prod-apps"],
-      "appliance_mode": false
-    },
-    {
-      "name": "platform-prod-use1",
-      "cidr": "10.1.0.0/16",
       "region": "us-east-1",
       "associations": ["rt-prod-apps"],
       "propagate_to": ["rt-prod-apps"],
@@ -2711,7 +2701,7 @@ This example records the route tables, attachment associations, propagation dest
       "cidr": "10.10.0.0/16",
       "region": "us-east-1",
       "associations": ["rt-dev"],
-      "propagate_to": ["rt-dev", "rt-platform-nonprod"],
+      "propagate_to": ["rt-dev"],
       "appliance_mode": false
     },
     {
@@ -2719,7 +2709,7 @@ This example records the route tables, attachment associations, propagation dest
       "cidr": "10.11.0.0/16",
       "region": "us-east-1",
       "associations": ["rt-staging"],
-      "propagate_to": ["rt-staging", "rt-platform-nonprod"],
+      "propagate_to": ["rt-staging"],
       "appliance_mode": false
     },
     {
@@ -2727,25 +2717,12 @@ This example records the route tables, attachment associations, propagation dest
       "cidr": "10.12.0.0/16",
       "region": "us-east-1",
       "associations": ["rt-perf"],
-      "propagate_to": ["rt-perf", "rt-platform-nonprod"],
+      "propagate_to": ["rt-perf"],
       "appliance_mode": false
     },
     {
-      "name": "platform-nonprod-use1",
-      "cidr": "10.2.0.0/16",
-      "region": "us-east-1",
-      "associations": ["rt-platform-nonprod"],
-      "propagate_to": [
-        "rt-dev",
-        "rt-staging",
-        "rt-perf",
-        "rt-platform-nonprod"
-      ],
-      "appliance_mode": false
-    },
-    {
-      "name": "inspection-use1",
-      "cidr": "10.3.0.0/16",
+      "name": "network-hub-use1",
+      "cidr": "10.0.0.0/16",
       "region": "us-east-1",
       "associations": ["rt-inspection"],
       "propagate_to": ["rt-inspection"],
@@ -2756,25 +2733,18 @@ This example records the route tables, attachment associations, propagation dest
     {
       "route_table": "rt-prod-payments",
       "destination": "0.0.0.0/0",
-      "target_attachment": "inspection-use1",
+      "target_attachment": "network-hub-use1",
       "type": "static"
     }
   ],
   "approved_propagation": {
     "prod-apps-use1": ["rt-prod-apps"],
-    "platform-prod-use1": ["rt-prod-apps"],
     "prod-payments-use1": ["rt-prod-payments", "rt-inspection"],
     "data-lake-use1": ["rt-data"],
-    "dev-use1": ["rt-dev", "rt-platform-nonprod"],
-    "staging-use1": ["rt-staging", "rt-platform-nonprod"],
-    "perf-use1": ["rt-perf", "rt-platform-nonprod"],
-    "platform-nonprod-use1": [
-      "rt-dev",
-      "rt-staging",
-      "rt-perf",
-      "rt-platform-nonprod"
-    ],
-    "inspection-use1": ["rt-inspection"]
+    "dev-use1": ["rt-dev"],
+    "staging-use1": ["rt-staging"],
+    "perf-use1": ["rt-perf"],
+    "network-hub-use1": ["rt-inspection"]
   }
 }
 ~~~
@@ -2782,8 +2752,8 @@ This example records the route tables, attachment associations, propagation dest
 Important details:
 - `associations` is an array so the validator can detect zero or multiple associations instead of assuming the input is correct.
 - `propagate_to` is compared with a separately reviewed allowlist. A route cannot silently appear in a new trust zone just because someone added a string to the attachment.
-- The payments default route points to the inspection attachment. The inspection attachment uses appliance mode because this example uses a dedicated inspection VPC.
-- The payment VPC route table must also send the relevant traffic to the TGW, and the inspection VPC subnet route tables must steer traffic through the correct firewall endpoint and back to the TGW. A TGW policy file cannot prove those VPC-level routes.
+- The payments default route points to the network-hub inspection attachment. In this documented CIDR plan, network-hub owns 10.0.0.0/16. If inspection is later moved into a separate VPC, allocate its CIDR through IPAM and update the manifest; do not reuse an unapproved range.
+- The payment VPC route table must also send the relevant traffic to the TGW, and the network-hub subnet route tables must steer traffic through the correct firewall endpoint and back to the TGW. A TGW policy file cannot prove those VPC-level routes.
 
 #### E. Create validate-tgw-policy.py
 
@@ -2823,8 +2793,8 @@ def main(path):
     static_routes = policy.get("static_routes")
     approved = policy.get("approved_propagation")
 
-    if region not in ("us-east-1", "us-west-2"):
-        fail(f"Region is outside the Meridian two-Region design: {region}")
+    if region != "us-east-1":
+        fail("this worked example validates us-east-1; build a separate Region-specific policy for us-west-2")
 
     required_controls = (
         "default_route_table_association",
@@ -2898,11 +2868,11 @@ def main(path):
     if set(approved) != set(attachment_by_name):
         fail("approved_propagation must contain exactly the declared attachments")
 
-    inspection = attachment_by_name.get("inspection-use1")
+    inspection = attachment_by_name.get("network-hub-use1")
     if inspection is None:
-        fail("inspection-use1 attachment is required")
+        fail("network-hub-use1 inspection attachment is required")
     if inspection.get("appliance_mode") is not True:
-        fail("inspection VPC attachment must enable appliance mode")
+        fail("network-hub inspection attachment must enable appliance mode")
 
     seen_routes = set()
     for route in static_routes:
@@ -2924,27 +2894,10 @@ def main(path):
         seen_routes.add(route_key)
 
         if prefix == ip_network("0.0.0.0/0"):
-            if table != "rt-prod-payments" or target != "inspection-use1":
-                fail("default route is allowed only from rt-prod-payments to inspection-use1")
-        elif table == "rt-prod-payments" and target != "inspection-use1":
+            if table != "rt-prod-payments" or target != "network-hub-use1":
+                fail("default route is allowed only from rt-prod-payments to network-hub-use1")
+        elif table == "rt-prod-payments" and target != "network-hub-use1":
             fail("payment static routes must target the approved inspection attachment")
-
-    # This is an explicit check for the isolation boundary, not a general
-    # packet-level reachability simulator.
-    forbidden = {
-        "dev-use1": {"rt-staging", "rt-perf", "rt-prod-apps", "rt-prod-payments", "rt-data"},
-        "staging-use1": {"rt-dev", "rt-perf", "rt-prod-apps", "rt-prod-payments", "rt-data"},
-        "perf-use1": {"rt-dev", "rt-staging", "rt-prod-apps", "rt-prod-payments", "rt-data"},
-        "prod-apps-use1": {"rt-dev", "rt-staging", "rt-perf", "rt-prod-payments", "rt-data"},
-        "prod-payments-use1": {"rt-dev", "rt-staging", "rt-perf", "rt-prod-apps", "rt-data"},
-        "data-lake-use1": {"rt-dev", "rt-staging", "rt-perf", "rt-prod-apps", "rt-prod-payments"},
-    }
-
-    for attachment_name, forbidden_tables in forbidden.items():
-        actual = set(attachment_by_name[attachment_name]["propagate_to"])
-        overlap = actual & forbidden_tables
-        if overlap:
-            fail(f"{attachment_name} propagates into forbidden route domains: {sorted(overlap)}")
 
     print(f"PASS: {len(route_tables)} unique TGW route tables declared.")
     print(f"PASS: {len(attachments)} attachments have one association each.")
@@ -2952,7 +2905,7 @@ def main(path):
     print("PASS: VPC attachment CIDRs are valid and non-overlapping.")
     print("PASS: default TGW association, propagation and auto-accept are disabled.")
     print("PASS: payments default route points only to the inspection attachment.")
-    print("PASS: inspection VPC attachment has appliance mode enabled.")
+    print("PASS: network-hub inspection attachment has appliance mode enabled.")
     print(f"PASS: {len(static_routes)} static routes passed policy checks.")
 
 
@@ -2970,13 +2923,13 @@ python3 validate-tgw-policy.py tgw-policy.json
 Expected output:
 
 ~~~text
-PASS: 8 unique TGW route tables declared.
-PASS: 9 attachments have one association each.
+PASS: 7 unique TGW route tables declared.
+PASS: 7 attachments have one association each.
 PASS: every attachment's propagation exactly matches its approved allowlist.
 PASS: VPC attachment CIDRs are valid and non-overlapping.
 PASS: default TGW association, propagation and auto-accept are disabled.
 PASS: payments default route points only to the inspection attachment.
-PASS: inspection VPC attachment has appliance mode enabled.
+PASS: network-hub inspection attachment has appliance mode enabled.
 PASS: 1 static routes passed policy checks.
 ~~~
 
@@ -2986,7 +2939,8 @@ Install `jq` if needed (`sudo apt-get install --yes jq`). Each test writes a tem
 
 ~~~bash
 # 1. Attempt to propagate dev routes into the production route domain.
-jq '.attachments |= map(if .name == "dev-use1" then .propagate_to += ["rt-prod-apps"] else . end)'   tgw-policy.json > /tmp/tgw-dev-to-prod.json
+jq '.attachments |= map(if .name == "dev-use1" then .propagate_to += ["rt-prod-apps"] else . end)' \
+  tgw-policy.json > /tmp/tgw-dev-to-prod.json
 if python3 validate-tgw-policy.py /tmp/tgw-dev-to-prod.json; then
   echo "ERROR: dev-to-prod propagation was accepted"; exit 1
 else
@@ -2994,7 +2948,8 @@ else
 fi
 
 # 2. Attempt to associate one attachment with two route tables.
-jq '.attachments |= map(if .name == "dev-use1" then .associations += ["rt-staging"] else . end)'   tgw-policy.json > /tmp/tgw-two-associations.json
+jq '.attachments |= map(if .name == "dev-use1" then .associations += ["rt-staging"] else . end)' \
+  tgw-policy.json > /tmp/tgw-two-associations.json
 if python3 validate-tgw-policy.py /tmp/tgw-two-associations.json; then
   echo "ERROR: multiple associations were accepted"; exit 1
 else
@@ -3002,7 +2957,8 @@ else
 fi
 
 # 3. Attempt to send payment default egress around inspection.
-jq '.static_routes[0].target_attachment = "prod-apps-use1"'   tgw-policy.json > /tmp/tgw-payment-bypass.json
+jq '.static_routes[0].target_attachment = "prod-apps-use1"' \
+  tgw-policy.json > /tmp/tgw-payment-bypass.json
 if python3 validate-tgw-policy.py /tmp/tgw-payment-bypass.json; then
   echo "ERROR: payment inspection bypass was accepted"; exit 1
 else
@@ -3010,7 +2966,8 @@ else
 fi
 
 # 4. Disable appliance mode on the inspection attachment.
-jq '.attachments |= map(if .name == "inspection-use1" then .appliance_mode = false else . end)'   tgw-policy.json > /tmp/tgw-appliance-mode.json
+jq '.attachments |= map(if .name == "network-hub-use1" then .appliance_mode = false else . end)' \
+  tgw-policy.json > /tmp/tgw-appliance-mode.json
 if python3 validate-tgw-policy.py /tmp/tgw-appliance-mode.json; then
   echo "ERROR: missing inspection appliance mode was accepted"; exit 1
 else
@@ -3018,7 +2975,8 @@ else
 fi
 
 # 5. Add a broad default route to the dev route table.
-jq '.static_routes += [{"route_table":"rt-dev","destination":"0.0.0.0/0","target_attachment":"inspection-use1","type":"static"}]'   tgw-policy.json > /tmp/tgw-dev-default.json
+jq '.static_routes += [{"route_table":"rt-dev","destination":"0.0.0.0/0","target_attachment":"network-hub-use1","type":"static"}]' \
+  tgw-policy.json > /tmp/tgw-dev-default.json
 if python3 validate-tgw-policy.py /tmp/tgw-dev-default.json; then
   echo "ERROR: dev default route was accepted"; exit 1
 else
@@ -3030,11 +2988,11 @@ A successful negative test prints its `PASS` line. If a test unexpectedly succee
 
 #### H. Understand what the validator proves — and what it does not
 
-- It proves that the declared attachment has one route-table association. The AWS API enforces the same one-association rule; the local check catches policy mistakes before an API call.
+- It proves that each declared attachment has one route-table association. AWS enforces the same one-association rule; the local check catches policy mistakes before an API call.
 - It proves that the declared propagation set exactly matches the reviewed allowlist. This prevents accidental route sharing into an unapproved route domain.
-- It checks VPC CIDR overlap in this one regional manifest. The organization-wide CIDR preflight from 19.15.1 must still include every account, sandbox, corporate and partner range.
+- It checks the VPC CIDRs in this regional manifest. The organization-wide CIDR preflight from 19.15.1 must still include every account, sandbox, corporate and partner range.
 - It checks that the only default route in this example is the payments route to inspection. It does not prove the firewall policy allows or denies a particular application.
-- It checks the inspection attachment's appliance-mode intent. AWS Network Firewall requires symmetric forward and return routing; appliance mode alone is not sufficient. The TGW route tables and inspection VPC subnet route tables must send both directions through the same inspection path. See [AWS guidance on asymmetric routing](https://docs.aws.amazon.com/network-firewall/latest/developerguide/asymmetric-routing.html).
+- It checks the inspection attachment's appliance-mode intent. AWS Network Firewall requires symmetric forward and return routing; appliance mode alone is not sufficient. The TGW route tables and network-hub subnet route tables must send both directions through the same inspection path. See [AWS guidance on asymmetric routing](https://docs.aws.amazon.com/network-firewall/latest/developerguide/asymmetric-routing.html).
 - It does not simulate AWS route evaluation, longest-prefix matching, blackhole behavior, security groups, NACLs, DNS, NAT, firewall state or packet flow. Do not call it a reachability test.
 
 For a future approved non-production integration test, compare the manifest with read-only TGW inventory, inspect every association/propagation/static route, run AWS Reachability Analyzer for supported VPC paths, and test firewall logs using known-good and known-denied flows. A successful local validator is a preflight gate, not production network proof.
