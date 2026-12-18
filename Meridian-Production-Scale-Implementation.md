@@ -20,6 +20,51 @@
 
 **No-deploy boundary:** do not run terraform apply, terragrunt apply, AFT account vending, Control Tower enrollment, EKS/database creation, IAM mutation or DNS changes. Static validation and mocked tests are in scope. IDs, emails, domains and secrets are placeholders.
 
+## How to follow this guide — sequential implementation path
+
+This is the build order. Follow it from top to bottom; do not jump straight to EKS or application deployment. The detailed design and configuration remain in the technical sections referenced by each step. A step is not complete because its prose has been read: its listed outputs must exist and its validation evidence must be reviewed.
+
+**Important scope:** this repository is a no-deploy implementation exercise. Work through architecture, configuration design, static checks and mocked tests only. Do not execute account vending, Terraform apply, AWS mutations, DNS changes or billable resource creation. A real production rollout would add controlled non-production integration, security, performance and operational acceptance gates before production.
+
+### Build sequence at a glance
+
+| Step | Build this | Read the detailed implementation | Do not start the next step until |
+|---:|---|---|---|
+| 0 | Confirm requirements and architecture decisions | [Scale contract and PDF reconciliation](#1-scale-contract), [planning phase](Phase-0-Project-Planning-and-Requirements.md) | Inventories, assumptions, owners and unresolved ADRs are recorded |
+| 1 | AWS Organization, Control Tower, account vending and account baseline | [Sections 2–4](#2-organization-and-account-inventory), [implementation increment 1](#18-implementation-increment-1--organizations-control-tower-aft-and-account-baseline) | Account/OU model and preventive-control tests are approved |
+| 2 | Human identity, workload identity and security services | [Identity and security](#4-identity-and-security), [baseline ownership](#189-baseline-ownership--what-runs-where) | Access matrix, logging, KMS and least-privilege contracts are defined |
+| 3 | Terraform/Terragrunt state and repository foundations | [Terraform state and repository](#6-terraform-state-and-repository), [static validation](#14-static-validation-only) | State isolation, locking, role boundaries and CI validation design are reviewed |
+| 4 | IPAM, VPCs, subnets, Transit Gateway, inspection and DNS | [Network foundation](#19-network-foundation--ipam-vpcs-transit-gateway-and-inspection) | CIDR, AZ, route, isolation and DNS tests pass statically |
+| 5 | EKS fleet, access, add-ons, Pod Identity, Karpenter and workload boundaries | [EKS foundation](#20-eks-foundation--cluster-fleet-identity-compute-and-operations) | Eight-cluster inventory, capacity, identity, security and upgrade contracts are reviewed |
+| 6 | Data services, ownership, backup and restore design | [Data platform](#22-data-platform--transactional-stores-event-streaming-cache-search-lake-and-recovery) | Data ownership, encryption, recovery objectives and restore tests are specified |
+| 7 | CI supply chain: test, build, scan, sign and publish artifacts | [Application delivery](#21-application-delivery--ci-artifact-trust-gitops-and-progressive-release) | OIDC, immutable artifacts, SBOM, signature and provenance checks are defined |
+| 8 | GitOps onboarding, progressive delivery and rollback | [Application delivery](#21-application-delivery--ci-artifact-trust-gitops-and-progressive-release) | Argo boundaries, promotion rules, canary analysis and rollback tests are defined |
+| 9 | Ingress and public edge: private origin, CloudFront, WAF, Shield and DNS/ARC contracts | [Edge implementation](#25-technical-validation-increment--edge-schema-corrections-and-execution-gates) | Origin isolation, TLS, cache policy, WAF logging and failover safety are reviewed |
+| 10 | Observability, SLOs, incident response and operational ownership | [Operations and observability](#23-observability-reliability-operations-finops-and-the-run-model) | Critical journeys, telemetry, alerts, runbooks and ownership have test evidence |
+| 11 | Regional recovery, failover/failback and production-readiness review | [Backup and DR](#12-backup-and-dr), [data recovery](#2215-regional-failover--data-plane-sequence), [ARC contract](#256-route-53-arc-failover-contract) | Restore/failover exercises have measured evidence; design claims are not mistaken for proven RTO/RPO |
+| 12 | FinOps, capacity and final acceptance | [FinOps and operations](#13-finops-and-operations), [operating model](#23-observability-reliability-operations-finops-and-the-run-model) | Budgets, allocation, peak capacity and accountable owners are approved |
+
+### Step-by-step working method
+
+For every step, use this exact sequence:
+
+1. **Read the objective and ownership.** Identify the account, Region, team and service boundary that owns the change.
+2. **Check prerequisites.** Confirm that every dependency in earlier steps has a defined output. If not, stop and resolve it rather than inventing a placeholder value.
+3. **Draw or inspect the target flow.** Identify inputs, outputs, trust boundaries, network paths and failure domains before writing configuration.
+4. **Create the configuration.** Use the production target and pinned interfaces described in the relevant section. Keep account IDs, ARNs, domains, email addresses and secrets as explicit placeholders in this no-deploy guide.
+5. **Validate locally/static-only.** Run only the relevant format, schema, policy, unit or mocked checks from Section 14. Never run apply or a command that mutates AWS.
+6. **Review negative cases.** Prove what must not be possible: unauthorized access, cross-environment routing, public origins, untrusted artifacts, unsafe promotion or dual-region writers.
+7. **Record evidence and decisions.** Save the test result, assumptions, unresolved issues and owner in the PR/ADR. Mark anything not tested as not tested.
+8. **Pass the completion gate.** Move forward only when the step's outputs and evidence are reviewed. A documentation-only check is not proof of AWS integration or production readiness.
+
+### Required output from each implementation step
+
+Each step should leave behind: (a) an architecture/configuration artifact, (b) explicit inputs and outputs, (c) validation commands and expected results, (d) at least one negative/failure test, (e) an ownership/rollback note, and (f) a completion decision. If an example in a later section lacks one of these, treat it as a design pattern still needing implementation—not as a completed production configuration.
+
+### Dependency rule
+
+The numbered build sequence is the authoritative implementation order. The later technical sections are detailed reference material, not an instruction to follow the document's section numbers blindly. In particular, Terraform state/bootstrap precedes workload stacks; network precedes EKS; EKS precedes cluster-hosted delivery components; data recovery is designed before service go-live; the application origin must exist before the public edge is attached; and observability/runbooks must be ready before any production acceptance decision.
+
 ### PDF reconciliation and decisions still required
 - **Accounts:** the detailed OU table names 12 core accounts (management; three security; two infrastructure; three non-production; two production; one data-lake) plus 14 squad sandboxes. The headline says about 14 AWS accounts. Do not invent two missing accounts; record the discrepancy for an ADR.
 - **Argo CD:** the PDF describes one shared platform-hub cluster and two Argo CD hubs. This guide models two isolated installations on that cluster. If two clusters were intended, revise inventory and capacity.
@@ -659,22 +704,25 @@ Policy tests enforce approved Regions; account OU/owner/tags; no CIDR overlap; n
 
 ## 15. Implementation order and acceptance gates
 
-| Order | Workstream | Evidence |
-|---:|---|---|
-| 1 | Architecture/ADRs | Account, cluster, Aurora inventories reconciled; CIDRs checked |
-| 2 | Organizations/Control Tower/AFT | OU/account request; SCP allow/deny tests |
-| 3 | Identity/security | Permission matrix, OIDC tests, logging/KMS checks |
-| 4 | IPAM/network/TGW | Route matrix, overlap tests, firewall/DNS design |
-| 5 | Terraform | State isolation, fmt/validate/TFLint/Checkov |
-| 6 | EKS fleet | Eight-cluster inventory, node pools, admission, quotas, upgrade plan |
-| 7 | Data | Five Aurora contexts, DynamoDB, Valkey, MSK, OpenSearch, S3, backup |
-| 8 | Supply chain/CI | OIDC, pinned actions, SBOM, scan, signature/provenance |
-| 9 | GitOps | Two hubs, AppProjects, ApplicationSets, canary/rollback |
-| 10 | Observability | OTel pipelines, cardinality budget, SLO/alert tests |
-| 11 | DR/operations | Restore/failover/failback runbooks and evidence |
-| 12 | FinOps | Budgets, tags, allocation and cost thresholds |
+Use the [sequential implementation path](#how-to-follow-this-guide--sequential-implementation-path) near the beginning of this document as the operator's checklist. This condensed matrix is the same order; it exists here as a final gate register.
 
-A gate is complete only when code/tests exist and evidence is reviewed. No-deploy work cannot prove AWS integration, performance, achieved RTO/RPO, PCI compliance or production readiness.
+| Order | Workstream | Required evidence before proceeding |
+|---:|---|---|
+| 0 | Requirements and ADRs | Account/cluster/Aurora inventories, scale assumptions, owners and CIDR plan reconciled |
+| 1 | Organizations, Control Tower, AFT and account baseline | OU/account model, baseline ownership, SCP positive/negative tests |
+| 2 | Identity and security | Human/workload access matrix, OIDC/Pod Identity contracts, logging/KMS checks |
+| 3 | Terraform foundation | Isolated state per layer, locking/recovery design, pinned toolchain and static checks |
+| 4 | IPAM, VPC, TGW, inspection and DNS | Non-overlap, AZ mapping, route matrix, payment isolation and negative reachability tests |
+| 5 | EKS fleet | Eight-cluster inventory, private API, add-on pins, node pools, admission, quotas and upgrade plan |
+| 6 | Data platform and recovery design | Five Aurora contexts, DynamoDB, Valkey, MSK, OpenSearch, S3, encryption and restore contracts |
+| 7 | CI and artifact supply chain | OIDC, pinned actions, tests, SBOM, scan, signature and provenance verification |
+| 8 | GitOps and progressive delivery | Two hubs, AppProjects, ApplicationSets, promotion, canary analysis and rollback tests |
+| 9 | Edge and ingress | Private-origin isolation, TLS, CloudFront/WAF policy, logging, Shield and DNS/ARC safety |
+| 10 | Observability and operations | OTel pipelines, cardinality budget, SLO/alert tests, incident ownership and runbooks |
+| 11 | DR exercises and production-readiness review | Restore/failover/failback procedures, measured evidence and explicit limitations |
+| 12 | FinOps and capacity acceptance | Budgets, tags, allocation, peak-capacity model and cost thresholds |
+
+**Gate rule:** a gate is complete only when its configuration/code, tests and evidence exist and are reviewed. In this no-deploy repository, static and mocked checks can validate structure and policy intent; they cannot prove AWS integration, performance, achieved RTO/RPO, PCI compliance or production readiness.
 
 ## 16. Version discipline
 
