@@ -2042,7 +2042,7 @@ security-coverage.json:
     },
     {
       "name": "config-conformance",
-      "service_principal": "config.amazonaws.com",
+      "service_principal": "config-multiaccountsetup.amazonaws.com",
       "scope": "approved-organization-ou-and-account-targets",
       "regions": ["us-east-1", "us-west-2"],
       "new_account_enrollment": "organization-conformance-pack",
