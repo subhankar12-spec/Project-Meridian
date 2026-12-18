@@ -771,6 +771,19 @@ Pin providers, modules, Helm charts, base-image digests and GitHub Actions full 
 
 ## 18. Implementation increment 1 — Organizations, Control Tower, AFT and account baseline
 
+### Execution sequence
+
+1. Resolve account-count, OU, ownership and Region decisions in [18.1](#181-architecture-decisions-before-account-vending).
+2. Define the target OU tree, account inventory and owners in [18.2](#182-target-ou-tree-and-ownership).
+3. Establish the Control Tower landing-zone prerequisites and bootstrap sequence in [18.3](#183-control-tower-bootstrap-sequence).
+4. Separate the AFT management plane and account-request workflow in [18.4](#184-aft-management-plane-design).
+5. Create the account customization repository structure in [18.5](#185-aft-customization-repository-layout).
+6. Assign baseline responsibilities to the correct account and pipeline in [18.6](#186-baseline-ownership--what-runs-where).
+7. Define account-local baseline configuration and central security controls in [18.7](#187-account-local-baseline-terraform-examples) and [18.8](#188-central-security-configuration-contract).
+8. Stage preventive SCPs safely, then run static and mocked tests in [18.9](#189-scp-and-control-tower-preventive-control-rollout) and [18.10](#1810-no-deploy-execution-and-test-workflow).
+9. Stop at the [increment 1 completion gate](#1811-increment-1-completion-gate).
+
+
 This increment turns the landing-zone design into a reviewable implementation contract. It is no-deploy: code and plans may be authored and statically checked, but no organization, account, OU, policy, role, trail or resource is to be created or changed.
 
 ### 18.1 Architecture decisions before account vending
@@ -1167,6 +1180,19 @@ Increment 1 is complete only when all evidence exists:
 ---
 
 ## 19. Network foundation — IPAM, VPCs, Transit Gateway and inspection
+
+### Execution sequence
+
+1. Assign account, network and security ownership in [19.1](#191-ownership).
+2. Allocate non-overlapping CIDRs through IPAM in [19.2](#192-ipam-address-plan).
+3. Derive three-AZ subnet ranges and validate their mapping in [19.3](#193-three-az-subnet-layout).
+4. Define the IPAM-backed VPC and subnet configuration in [19.4](#194-terraform-pattern--ipam-backed-vpc-and-derived-subnets).
+5. Specify route-table responsibilities before creating attachments in [19.5](#195-route-table-responsibilities).
+6. Design TGW segmentation and implement the TGW/RAM pattern in [19.6](#196-transit-gateway-topology-and-segmentation) and [19.7](#197-terraform-pattern--tgw-and-ram).
+7. Add payment egress inspection, DNS controls and central flow logs in [19.8](#198-centralized-payment-egress-inspection), [19.9](#199-route-53-resolver-and-dns-firewall) and [19.10](#1910-vpc-flow-logs--central-delivery).
+8. Define cross-Region connectivity and explicit security boundaries in [19.11](#1911-cross-region-connectivity-and-dr) and [19.12](#1912-network-security-boundaries).
+9. Prove intended and forbidden paths with the [connectivity matrix](#1913-connectivity-matrix), [validation tests](#1914-no-deploy-validation-and-acceptance-tests) and [completion gate](#1916-increment-2-completion-gate).
+
 
 **Scope:** production network implementation contract at the blueprint's scale. Code is representative and must be pinned/schema-validated before any future deployment. No resources are deployed by this increment.
 
@@ -1644,6 +1670,20 @@ Retain plan, route diff, attachment IDs, policy diff, approvers, validation outp
 ---
 
 ## 20. EKS foundation — cluster fleet, identity, compute and operations
+
+### Execution sequence
+
+1. Confirm the eight-cluster fleet, account placement and owners in [20.1](#201-cluster-fleet-and-ownership).
+2. Pin supported Kubernetes and add-on versions in [20.2](#202-version-and-release-policy).
+3. Configure the private control plane, encryption and access entries in [20.3](#203-eks-cluster-control-plane--private-api-encryption-and-access-entries).
+4. Add and pin core EKS add-ons in [20.4](#204-eks-add-ons-and-vpc-cni).
+5. Establish least-privilege workload identity with Pod Identity in [20.5](#205-workload-identity--eks-pod-identity).
+6. Configure Karpenter roles, queue, NodePools, NodeClasses and disruption policy in [20.6](#206-karpenter-architecture-and-bootstrap).
+7. Prove capacity headroom and scheduling constraints in [20.7](#207-capacity-headroom-and-scheduling).
+8. Bootstrap platform add-ons, then enforce namespace/workload isolation in [20.8](#208-platform-add-ons--bootstrap-and-gitops-ownership) and [20.9](#209-namespace-and-workload-isolation).
+9. Define upgrade, troubleshooting and static acceptance procedures in [20.10](#2010-cluster-upgrades-and-lifecycle), [20.11](#2011-operations-and-troubleshooting) and [20.12](#2012-no-deploy-validation-and-acceptance-criteria).
+10. Stop at the [increment 3 completion gate](#2013-increment-3-completion-gate).
+
 
 **Scope:** implement the eight-cluster EKS fleet from the blueprint. This section documents the cluster baseline and representative Terraform/Kubernetes configuration. It is not a request to create clusters. No AWS resources or Kubernetes objects are deployed.
 
@@ -2322,6 +2362,19 @@ Static checks run in CI without AWS credentials:
 ---
 
 ## 21. Application delivery — CI, artifact trust, GitOps and progressive release
+
+### Execution sequence
+
+1. Trace the complete source-to-production delivery contract in [21.1](#211-end-to-end-delivery-contract).
+2. Establish repository ownership, GitHub-to-AWS OIDC and runner isolation in [21.2](#212-repository-and-ownership-model), [21.3](#213-github-to-aws-identity-and-ecr-permissions) and [21.4](#214-runner-architecture-and-build-isolation).
+3. Define reusable workflows and build/test contracts in [21.5](#215-reusable-workflow-contract).
+4. Build, scan, sign and attest immutable artifacts in [21.6](#216-image-construction-scanning-signatures-and-provenance).
+5. Promote by updating the GitOps repository through a controlled bot in [21.7](#217-promotion-bot-and-gitops-repository-update).
+6. Configure the two Argo CD hubs, cluster registration and GitOps repository structure in [21.8](#218-argo-cd-hub-topology-and-cluster-registration) and [21.9](#219-gitops-repository-structure-and-cluster-metadata).
+7. Define ApplicationSets, AppProjects, sync order and golden-path charts in [21.10](#2110-applicationsets-appprojects-and-sync-safety), [21.11](#2111-sync-waves-add-on-order-and-object-ownership) and [21.12](#2112-golden-path-chart-contract).
+8. Add canary analysis, release ordering, secrets and rollback behavior in [21.13](#2113-progressive-delivery-with-argo-rollouts) through [21.16](#2116-drift-rollback-and-emergency-operations).
+9. Run no-deploy validation and stop at the [increment 4 completion gate](#2117-no-deploy-validation-and-acceptance-criteria).
+
 
 **Purpose:** turn a reviewed change in one of the 45 service repositories into a verified immutable image, then promote that exact image through dev, staging and both production Regions. GitHub Actions builds and proves the artifact. The GitOps repository records desired state. Argo CD reconciles clusters. Argo Rollouts controls customer traffic. CI never receives Kubernetes credentials.
 
@@ -3018,6 +3071,17 @@ Live acceptance tests required before production approval (not performed here):
 
 ## 22. Data platform — transactional stores, event streaming, cache, search, lake and recovery
 
+### Execution sequence
+
+1. Assign data ownership and service boundaries, then confirm the sizing baseline in [22.1](#221-data-architecture-and-ownership) and [22.2](#222-sizing-baseline-from-the-blueprint).
+2. Define Terraform ownership and state boundaries in [22.3](#223-terraform-ownership-and-module-boundaries).
+3. Design Aurora clusters, connection management, database identity and safe schema migration in [22.4](#224-aurora-postgresql--cluster-contract) through [22.7](#227-schema-migration--expand-migrate-contract).
+4. Define DynamoDB keys/replication, Valkey cache correctness, OpenSearch derived indexes and MSK event semantics in [22.8](#228-dynamodb--table-and-key-design) through [22.12](#2212-cross-region-event-replication).
+5. Define S3 lake layout, lifecycle, immutable backups and restore tests in [22.13](#2213-s3--buckets-lake-layout-and-lifecycle) and [22.14](#2214-backup-immutability-and-restore-testing).
+6. Specify regional data failover, observability, access and privacy controls in [22.15](#2215-regional-failover--data-plane-sequence) through [22.18](#2218-no-deploy-validation-and-acceptance-criteria).
+7. Stop at the [increment 5 completion gate](#2219-increment-5-completion-gate).
+
+
 **Purpose:** implement the data layer for a 10-million-user commerce platform without treating every workload as a database problem. Each store has one defined access pattern, owner, consistency model, scaling method, security boundary, backup method and recovery objective.
 
 **No-deploy boundary:** this section is an implementation reference. It does not create AWS resources, database schemas, topics, buckets, replication, secrets or Kubernetes objects. Resource sizes below preserve the blueprint's planning baseline; they must be load-tested and cost-checked before approval.
@@ -3612,6 +3676,16 @@ Live acceptance tests required before production:
 
 ## 23. Observability, reliability operations, FinOps and the run model
 
+### Execution sequence
+
+1. Define service objectives, operational ownership and regional signal boundaries in [23.1](#231-operating-objectives-and-ownership) and [23.2](#232-signal-architecture-and-regional-boundaries).
+2. Specify collection pipelines, telemetry contracts and cardinality controls in [23.3](#233-collection-pipeline-and-data-contracts) and [23.4](#234-metrics-cardinality-and-retention-controls).
+3. Define SLIs/SLOs, alert routing, dashboards, logs, traces and synthetic monitoring in [23.5](#235-service-level-indicators-and-objectives) through [23.9](#239-synthetic-and-real-user-monitoring).
+4. Establish incident response, service runbooks and change safety in [23.10](#2310-incident-response-operating-model) through [23.12](#2312-change-management-and-release-safety).
+5. Implement cost allocation, optimization and peak-event capacity controls in [23.13](#2313-finops-allocation-and-showback) through [23.17](#2317-operational-calendar).
+6. Review the [acceptance gates](#2318-acceptance-gates) and [no-deploy validation plan](#2319-validation-plan-no-deployment) before declaring the operating model designed.
+
+
 This section turns the blueprint's monitoring and operating model into an implementable operating contract for the eight-cluster fleet, 45 services, 14 product squads, 10-person platform team and two-Region production footprint. This is a documentation/configuration reference. No AWS resources, alert routes, dashboards, PagerDuty services or workloads are created by this change.
 
 ### 23.1 Operating objectives and ownership
@@ -4167,6 +4241,15 @@ The guide is now a substantial end-to-end production-scale reference, but it is 
 ---
 
 ## 25. Technical validation increment — edge, schema corrections and execution gates
+
+### Execution sequence
+
+1. Review the corrected findings and ownership boundaries in [25.1](#251-findings-corrected) and [25.2](#252-edge-architecture-and-ownership).
+2. Define the CloudFront-scope WAF policy, rollout mode and logging in [25.3](#253-cloudfront-scope-waf-provider-and-initial-observe-policy).
+3. Configure the private ALB origin and CloudFront VPC origin in [25.4](#254-private-alb-and-cloudfront-vpc-origin).
+4. Define Shield protection and the operator-controlled ARC failover contract in [25.5](#255-shield-advanced-and-response-ownership) and [25.6](#256-route-53-arc-failover-contract).
+5. Run the static validation contract, review the acceptance matrix and track remaining P0 work in [25.7](#257-terraform-and-static-validation-contract) through [25.9](#259-remaining-p0-work).
+
 
 **Scope:** Cross-section consistency review and implementation closure for the first P0 gaps. This remains a no-deploy reference. Provider schemas were compared with pinned documentation, but no Terraform init/validate, Helm lint, Kubernetes schema check, AWS API call, plan or apply was executed.
 
