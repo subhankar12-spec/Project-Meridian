@@ -945,7 +945,6 @@ resource "aws_s3_account_public_access_block" "this" {
 resource "aws_accessanalyzer_analyzer" "account" {
   analyzer_name = format("meridian-%s-%s", var.account_name, var.aws_region)
   type          = "ACCOUNT"
-  region        = var.aws_region
 }
 ~~~
 
