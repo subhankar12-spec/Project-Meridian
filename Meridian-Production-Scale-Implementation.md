@@ -2516,12 +2516,15 @@ Do not model one attachment as having two route-table associations.
 
 | TGW table | Associated attachments | Installed routes | Intended reachability |
 |---|---|---|---|
-| rt-prod-apps | prod-apps, platform-prod | Approved apps and platform-prod prefixes | Apps production only; no payments/data/non-prod by default |
-| rt-prod-payments | prod-payments | Approved processor and narrowly scoped app-to-payment service prefixes | PCI/payment boundary; default deny |
-| rt-data | data-lake | Approved producer prefixes and data service endpoints | Data services only; no broad transit |
-| rt-nonprod | dev, staging, perf, platform-nonprod | Approved non-prod/platform-nonprod and corporate prefixes | Non-production only; no prod |
-| rt-inspection | Inspection VPC | Spoke return prefixes and static inspection/default routes | Controlled inspection/egress |
-| rt-network-services | network-hub | Only Resolver/inspection/operations prefixes | Network services, not unrestricted transit |
+| rt-prod-apps | prod-apps | prod-apps and explicitly approved private-service routes | Apps production only; no payments/data/non-prod by default |
+| rt-prod-payments | prod-payments | payment prefix plus static default route to inspection | PCI/payment boundary; default deny except inspected egress |
+| rt-data | data-lake | data-lake and approved producer prefixes | Data services only; no broad transit |
+| rt-dev | dev | dev prefix and explicitly approved shared-service prefixes | Dev only; no staging/perf/prod by default |
+| rt-staging | staging | staging prefix and explicitly approved shared-service prefixes | Staging only; no dev/perf/prod by default |
+| rt-perf | perf | perf prefix and explicitly approved shared-service prefixes | Performance only; no dev/staging/prod by default |
+| rt-inspection | network-hub inspection attachment | payment return prefix and approved inspection routes | Controlled inspection/egress |
+
+The shared-services attachment is intentionally not assigned a CIDR or included in this route table example. ADR-NET-001 must decide whether to split it into production and non-production VPCs; reserve their CIDRs through IPAM before adding their attachments and propagation rules.
 
 Do not propagate every attachment into every table or add a broad 10.0.0.0/8 route. Payments-to-apps is denied by default and opened only for named services, ports and destinations. A route is not application authorization.
 
@@ -2561,9 +2564,19 @@ resource "aws_ec2_transit_gateway_route_table" "network_services" {
   tags = { Name = "rt-network-services" }
 }
 
-resource "aws_ec2_transit_gateway_route_table" "nonprod" {
+resource "aws_ec2_transit_gateway_route_table" "dev" {
   transit_gateway_id = aws_ec2_transit_gateway.regional.id
-  tags = { Name = "rt-nonprod" }
+  tags = { Name = "rt-dev" }
+}
+
+resource "aws_ec2_transit_gateway_route_table" "staging" {
+  transit_gateway_id = aws_ec2_transit_gateway.regional.id
+  tags = { Name = "rt-staging" }
+}
+
+resource "aws_ec2_transit_gateway_route_table" "perf" {
+  transit_gateway_id = aws_ec2_transit_gateway.regional.id
+  tags = { Name = "rt-perf" }
 }
 
 resource "aws_ec2_transit_gateway_route_table" "inspection" {
@@ -3103,7 +3116,7 @@ Create a TGW in us-east-1 and another in us-west-2. Use TGW peering only for app
 | VPC/subnet | Route segmentation | Dedicated route tables; no public IP on workloads |
 | Security group | Stateful workload allow rules | App-to-database from named app SGs |
 | NACL | Optional stateless guardrail | Documented coarse subnet boundary only |
-| TGW | Inter-VPC segmentation | Separate prod/nonprod/inspection tables |
+| TGW | Inter-VPC segmentation | Separate prod, per-environment non-prod and inspection tables |
 | Network Firewall | Central inspection | Payment egress allowlist |
 | DNS Firewall | Domain filtering | Block malicious domains |
 | Endpoint policy | AWS API boundary | Restrict S3/ECR/Secrets Manager |
@@ -3139,7 +3152,7 @@ CI must validate network intent without AWS credentials or apply:
 5. Public IP assignment is disabled for workload subnets.
 6. Data route tables have no IGW/general Internet route.
 7. Private defaults point only to approved same-AZ NAT or TGW inspection.
-8. rt-prod has no non-prod routes and rt-nonprod has no prod routes.
+8. rt-prod-apps, rt-prod-payments and rt-data have no non-production routes; rt-dev, rt-staging and rt-perf have no production or cross-environment routes by default.
 9. TGW default association/propagation is disabled; every attachment has one explicit association.
 10. No unapproved peering, IGW, EIP, public subnet or route exists.
 11. Inspection forward/return paths are symmetric and appliance mode is enabled where required.
