@@ -2486,7 +2486,7 @@ output "subnet_cidrs" {
 }
 ~~~
 
-This is a subnet-allocation pattern, not a complete VPC module. IGW, NAT, route tables, endpoints, Flow Logs, TGW attachment and SGs are separate. Transit /28 subnets can use cidrsubnet(vpc_cidr, 12, 1280/1281/1282) only after those netnums are reserved in the approved manifest; for a 10.x.0.0/16 VPC they resolve to the .20.0/28, .20.16/28 and .20.32/28 ranges. The actual implementation must use an exact approved provider pin and validate all generated subnets for uniqueness, containment and overlap.
+This is a subnet-allocation pattern, not a complete VPC module. IGW, NAT, route tables, endpoints, Flow Logs, TGW attachment and SGs are separate. Transit /28 subnets can use cidrsubnet(vpc_cidr, 12, 320/321/322) only after those netnums are reserved in the approved manifest; for a 10.x.0.0/16 VPC they resolve to the .20.0/28, .20.16/28 and .20.32/28 ranges. The actual implementation must use an exact approved provider pin and validate all generated subnets for uniqueness, containment and overlap.
 
 ### 19.5 Route-table responsibilities
 
@@ -2770,6 +2770,357 @@ This validates only the illustrative manifest. Production CI must load the same 
 Rehearse IPAM exhaustion/overlap, TGW attachment and route failures, route blackholes, asymmetric firewall routing, firewall exception/rollback, Resolver health/forwarding loops, DNS false positives, Flow Logs delivery/S3/KMS failures, and TGW peering/DR failback.
 
 Retain plan, route diff, attachment IDs, policy diff, approvers, validation output and commit SHA. Alert on VPC CIDR, subnet route, TGW association/propagation/static route, RAM share, firewall, Resolver, DNS Firewall and Flow Logs changes.
+
+### 19.15.1 Complete local CIDR and subnet preflight — worked example
+
+The earlier CIDR example showed the intended subnet ranges, but a reader still had to translate the plan into a repeatable check. This exercise closes that gap. You will create one JSON source-of-truth file and one Python validator. The validator uses Python's built-in `ipaddress` library; no third-party package, AWS credential or network connection is required.
+
+This is still a **static design check**. It does not allocate an IPAM block, create a VPC or prove that the live AWS IPAM pool has capacity.
+
+#### First, correct the transit subnet calculation
+
+There is an important arithmetic correction to the illustrative expression in Section 19.4. For a /16 VPC divided into /28 subnets, the netnums for the three documented transit ranges are **320, 321 and 322**, not 1280, 1281 and 1282:
+
+| Desired transit subnet | Correct expression |
+|---|---|
+| 10.20.20.0/28 | `cidrsubnet("10.20.0.0/16", 12, 320)` |
+| 10.20.20.16/28 | `cidrsubnet("10.20.0.0/16", 12, 321)` |
+| 10.20.20.32/28 | `cidrsubnet("10.20.0.0/16", 12, 322)` |
+
+Why? A /16 contains 65,536 addresses. A /28 contains 16 addresses. Therefore there are 4,096 /28 blocks in a /16. The netnum is the zero-based block number: the first block at 10.20.0.0/28 is 0; the block beginning at 10.20.20.0 is 320. The validator below calculates the child networks instead of relying on mental arithmetic.
+
+#### Step 1 — understand the input and output
+
+The input describes:
+- The Regions allowed by the architecture.
+- Address ranges reserved for corporate/VPN and future AWS growth.
+- Every currently named VPC in the network allocation plan.
+- The subnet sizes and zero-based subnet indexes used for each VPC.
+
+The output is a validation result and a printed subnet allocation table. The JSON is the input contract; the Python script reads it and checks the contract. Do not maintain a second hand-edited list of calculated subnet CIDRs.
+
+```text
+network-preflight/
+├── network-plan.json
+└── validate-network-plan.py
+
+network-plan.json
+      |
+      v
+validate-network-plan.py
+      |
+      +--> VPC CIDR and Region checks
+      +--> corporate / reserved-range overlap checks
+      +--> child subnet calculation
+      +--> subnet containment and overlap checks
+      |
+      v
+PASS / FAIL + calculated CIDRs
+```
+
+#### Step 2 — create the exercise directory and check Python
+
+Run these commands in WSL Ubuntu or another Linux shell:
+
+~~~bash
+mkdir -p meridian-network-preflight
+cd meridian-network-preflight
+python3 --version
+~~~
+
+Use Python 3.9 or newer for this exercise. On Ubuntu, install the interpreter only if it is missing:
+
+~~~bash
+sudo apt-get update
+sudo apt-get install --yes python3
+python3 --version
+~~~
+
+The script uses only modules included with Python. You do not need to install `pip`, Terraform, the AWS CLI or a Python package.
+
+#### Step 3 — create network-plan.json
+
+Create this complete example. It includes the ten VPCs currently named in the guide's allocation plan. The /16 values are the architecture's illustrative allocations; a production allocation must be reconciled with the complete account inventory, all 14 squad sandboxes, on-premises networks, partner networks and any additional VPCs before approval.
+
+~~~json
+{
+  "schema_version": "1.0",
+  "approved_regions": ["us-east-1", "us-west-2"],
+  "reserved_ranges": [
+    {"name": "corporate-vpn", "cidr": "172.16.0.0/12"},
+    {"name": "future-growth", "cidr": "10.48.0.0/12"}
+  ],
+  "vpcs": [
+    {"name": "network-hub-use1", "region": "us-east-1", "cidr": "10.0.0.0/16"},
+    {"name": "shared-services-use1", "region": "us-east-1", "cidr": "10.1.0.0/16"},
+    {"name": "dev-use1", "region": "us-east-1", "cidr": "10.10.0.0/16"},
+    {"name": "staging-use1", "region": "us-east-1", "cidr": "10.11.0.0/16"},
+    {"name": "perf-use1", "region": "us-east-1", "cidr": "10.12.0.0/16"},
+    {"name": "prod-apps-use1", "region": "us-east-1", "cidr": "10.20.0.0/16"},
+    {"name": "prod-apps-usw2", "region": "us-west-2", "cidr": "10.21.0.0/16"},
+    {"name": "prod-payments-use1", "region": "us-east-1", "cidr": "10.30.0.0/16"},
+    {"name": "prod-payments-usw2", "region": "us-west-2", "cidr": "10.31.0.0/16"},
+    {"name": "data-lake-use1", "region": "us-east-1", "cidr": "10.40.0.0/16"}
+  ],
+  "subnet_plan": {
+    "public":  {"new_prefix": 24, "netnums": [0, 1, 2]},
+    "intra":   {"new_prefix": 24, "netnums": [3, 4, 5]},
+    "data":    {"new_prefix": 22, "netnums": [2, 3, 4]},
+    "transit": {"new_prefix": 28, "netnums": [320, 321, 322]},
+    "app":     {"new_prefix": 19, "netnums": [1, 2, 3]}
+  },
+  "availability_zones": ["az-a", "az-b", "az-c"]
+}
+~~~
+
+The labels `az-a`, `az-b` and `az-c` are logical slots, not literal AWS AZ names. At implementation time, map them to the approved AZ IDs for each account. AZ letters can map to different physical zones across accounts.
+
+#### Step 4 — create validate-network-plan.py
+
+Create the validator exactly as shown:
+
+~~~python
+#!/usr/bin/env python3
+import json
+import sys
+from ipaddress import ip_network
+from pathlib import Path
+
+
+def fail(message):
+    print(f"FAIL: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def load_manifest(path):
+    try:
+        with Path(path).open(encoding="utf-8") as file:
+            return json.load(file)
+    except FileNotFoundError:
+        fail(f"manifest not found: {path}")
+    except json.JSONDecodeError as error:
+        fail(f"invalid JSON at line {error.lineno}: {error.msg}")
+
+
+def parse_network(value, label):
+    try:
+        return ip_network(value, strict=True)
+    except ValueError as error:
+        fail(f"{label} is not a valid network CIDR: {error}")
+
+
+def main(path):
+    manifest = load_manifest(path)
+
+    if manifest.get("schema_version") != "1.0":
+        fail("schema_version must be 1.0")
+
+    approved_regions = manifest.get("approved_regions")
+    vpc_records = manifest.get("vpcs")
+    reserved_records = manifest.get("reserved_ranges")
+    subnet_plan = manifest.get("subnet_plan")
+    azs = manifest.get("availability_zones")
+
+    if not isinstance(approved_regions, list) or not approved_regions:
+        fail("approved_regions must be a non-empty array")
+    if not isinstance(vpc_records, list) or not vpc_records:
+        fail("vpcs must be a non-empty array")
+    if not isinstance(reserved_records, list):
+        fail("reserved_ranges must be an array")
+    if not isinstance(subnet_plan, dict) or not subnet_plan:
+        fail("subnet_plan must be a non-empty object")
+    if not isinstance(azs, list) or len(azs) != 3 or len(set(azs)) != 3:
+        fail("availability_zones must contain exactly three unique AZ slots")
+
+    reserved = []
+    for item in reserved_records:
+        network = parse_network(item["cidr"], item["name"])
+        reserved.append((item["name"], network))
+
+    vpcs = []
+    names = set()
+
+    for item in vpc_records:
+        name = item.get("name")
+        region = item.get("region")
+        if not isinstance(name, str) or not name:
+            fail("every VPC must have a non-empty name")
+        if name in names:
+            fail(f"duplicate VPC name: {name}")
+        names.add(name)
+
+        if region not in approved_regions:
+            fail(f"{name} uses unapproved Region: {region}")
+
+        network = parse_network(item.get("cidr", ""), name)
+        if network.version != 4:
+            fail(f"{name} must use IPv4 in this exercise")
+        if network.prefixlen != 16:
+            fail(f"{name} must receive a /16 from its regional IPAM pool")
+
+        for reserved_name, reserved_network in reserved:
+            if network.overlaps(reserved_network):
+                fail(f"{name} overlaps reserved range {reserved_name} ({reserved_network})")
+
+        vpcs.append((name, region, network))
+
+    # A VPC CIDR must be unique across this organization-wide plan.
+    for index, (name, _, network) in enumerate(vpcs):
+        for other_name, _, other_network in vpcs[index + 1:]:
+            if network.overlaps(other_network):
+                fail(f"VPC overlap: {name} ({network}) overlaps {other_name} ({other_network})")
+
+    total_subnets = 0
+    for vpc_name, _, vpc_network in vpcs:
+        vpc_subnets = []
+
+        for tier, specification in subnet_plan.items():
+            new_prefix = specification.get("new_prefix")
+            netnums = specification.get("netnums")
+
+            if not isinstance(new_prefix, int) or not vpc_network.prefixlen < new_prefix <= 32:
+                fail(f"{vpc_name}/{tier}: new_prefix must be longer than the VPC prefix")
+            if not isinstance(netnums, list) or len(netnums) != 3:
+                fail(f"{vpc_name}/{tier}: exactly three subnet netnums are required")
+
+            available_blocks = 2 ** (new_prefix - vpc_network.prefixlen)
+            if len(set(netnums)) != 3:
+                fail(f"{vpc_name}/{tier}: duplicate subnet netnum")
+            for netnum in netnums:
+                if not isinstance(netnum, int) or netnum < 0 or netnum >= available_blocks:
+                    fail(f"{vpc_name}/{tier}: netnum {netnum} is outside the {available_blocks} available blocks")
+
+            for az, netnum in zip(azs, netnums):
+                # subnets() returns child networks in ascending address order.
+                subnet = next(
+                    child for index, child in enumerate(
+                        vpc_network.subnets(new_prefix=new_prefix)
+                    ) if index == netnum
+                )
+
+                if not subnet.subnet_of(vpc_network):
+                    fail(f"{vpc_name}/{tier}/{az}: subnet is outside its VPC")
+                for other_tier, other_subnet in vpc_subnets:
+                    if subnet.overlaps(other_subnet):
+                        fail(
+                            f"{vpc_name}: {tier}/{az} ({subnet}) overlaps "
+                            f"{other_tier} ({other_subnet})"
+                        )
+
+                vpc_subnets.append((f"{tier}/{az}", subnet))
+                total_subnets += 1
+
+    print(f"PASS: {len(vpcs)} VPC CIDRs are unique, non-overlapping /16 allocations.")
+    print(f"PASS: {len(reserved)} reserved ranges do not overlap any VPC.")
+    print(f"PASS: {total_subnets} child subnets are valid, contained and non-overlapping.")
+    print("PASS: all VPCs use approved Regions and a three-AZ subnet plan.")
+    print()
+    print("Calculated subnets for prod-apps-use1:")
+    sample = next(network for name, _, network in vpcs if name == "prod-apps-use1")
+    for tier, specification in subnet_plan.items():
+        children = list(sample.subnets(new_prefix=specification["new_prefix"]))
+        for az, netnum in zip(azs, specification["netnums"]):
+            print(f"  {tier:8} {az}: {children[netnum]}")
+
+
+if __name__ == "__main__":
+    manifest_path = sys.argv[1] if len(sys.argv) > 1 else "network-plan.json"
+    main(manifest_path)
+~~~
+
+#### Step 5 — run the validator
+
+Run:
+
+~~~bash
+python3 validate-network-plan.py network-plan.json
+~~~
+
+Expected summary:
+
+~~~text
+PASS: 10 VPC CIDRs are unique, non-overlapping /16 allocations.
+PASS: 2 reserved ranges do not overlap any VPC.
+PASS: 150 child subnets are valid, contained and non-overlapping.
+PASS: all VPCs use approved Regions and a three-AZ subnet plan.
+~~~
+
+The calculated prod-apps-use1 ranges must include:
+
+| Tier | AZ A | AZ B | AZ C |
+|---|---|---|---|
+| Public | 10.20.0.0/24 | 10.20.1.0/24 | 10.20.2.0/24 |
+| Intra | 10.20.3.0/24 | 10.20.4.0/24 | 10.20.5.0/24 |
+| Data | 10.20.8.0/22 | 10.20.12.0/22 | 10.20.16.0/22 |
+| Transit | 10.20.20.0/28 | 10.20.20.16/28 | 10.20.20.32/28 |
+| App | 10.20.32.0/19 | 10.20.64.0/19 | 10.20.96.0/19 |
+
+#### Step 6 — understand the Python without needing prior Python experience
+
+- `import json` reads the JSON manifest. `ip_network` understands CIDR notation and can calculate/compare address ranges.
+- `load_manifest()` opens the file and converts its JSON text into Python dictionaries and lists. A dictionary is a set of key/value pairs; a list is an ordered collection.
+- `parse_network()` converts text such as `10.20.0.0/16` into a network object. `strict=True` rejects a CIDR whose supplied address has host bits set instead of silently normalizing it.
+- `names` is a set. A set keeps unique values, so it is useful for detecting duplicate VPC names and AZ slots.
+- `network.overlaps(other_network)` checks whether two address ranges intersect. `subnet_of()` proves a child range is inside its parent VPC.
+- `network.subnets(new_prefix=...)` generates the possible child ranges. The netnum selects one child by its zero-based position.
+- `zip(azs, netnums)` pairs the first subnet index with the first AZ slot, the second with the second, and so on.
+- `fail()` prints a useful error and exits with a non-zero status. CI treats that as a failed check.
+- The script does not use boto3, the AWS CLI or credentials. It cannot see live IPAM allocations or AWS route tables.
+
+#### Step 7 — prove that bad plans are rejected
+
+These tests create temporary invalid copies. They do not modify the original manifest.
+
+~~~bash
+# Test 1: make two VPCs overlap. The validator must fail.
+jq '.vpcs[1].cidr = .vpcs[0].cidr' network-plan.json > /tmp/network-overlap.json
+if python3 validate-network-plan.py /tmp/network-overlap.json; then
+  echo "ERROR: overlapping VPCs were accepted"
+  exit 1
+else
+  echo "PASS: overlapping VPC test was rejected"
+fi
+
+# Test 2: use a Region outside the approved architecture.
+jq '.vpcs[0].region = "eu-west-1"' network-plan.json > /tmp/network-region.json
+if python3 validate-network-plan.py /tmp/network-region.json; then
+  echo "ERROR: unapproved Region was accepted"
+  exit 1
+else
+  echo "PASS: unapproved Region test was rejected"
+fi
+
+# Test 3: allocate a /20 instead of the required /16.
+jq '.vpcs[0].cidr = "10.0.0.0/20"' network-plan.json > /tmp/network-prefix.json
+if python3 validate-network-plan.py /tmp/network-prefix.json; then
+  echo "ERROR: incorrect VPC prefix was accepted"
+  exit 1
+else
+  echo "PASS: incorrect VPC prefix test was rejected"
+fi
+
+# Test 4: give two AZs the same child subnet index.
+jq '.subnet_plan.app.netnums = [1, 1, 3]' network-plan.json > /tmp/network-subnet-duplicate.json
+if python3 validate-network-plan.py /tmp/network-subnet-duplicate.json; then
+  echo "ERROR: duplicate subnet indexes were accepted"
+  exit 1
+else
+  echo "PASS: duplicate subnet index test was rejected"
+fi
+~~~
+
+Each invalid test should print its `PASS: ... was rejected` line. If the validator unexpectedly accepts an invalid file, the wrapper exits non-zero and the preflight must not be considered complete.
+
+#### What this exercise still cannot prove
+
+- The live IPAM pool exists, has the expected locale, has free capacity or permits the intended account to allocate.
+- Every account, sandbox, partner and on-premises CIDR is present in the manifest.
+- The selected AZ IDs are available and consistent with the account's network design.
+- AWS has created the subnets with the expected route tables, NACLs, endpoints and security groups.
+- TGW routes, Network Firewall endpoints and return paths are correct.
+- The chosen EKS node/pod density fits after AWS-reserved addresses, ENI limits, prefix delegation, rollout surge and AZ failure are accounted for.
+
+Before a real rollout, generate the manifest from the approved IPAM inventory, reconcile it against every account/Region, run the same static checks in CI, then add controlled non-production AWS integration tests such as IPAM allocation checks and Reachability Analyzer. This repository's no-deploy workflow stops before those mutations.
 
 ### 19.16 Increment 2 completion gate
 
