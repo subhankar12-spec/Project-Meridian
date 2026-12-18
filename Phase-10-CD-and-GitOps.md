@@ -1297,10 +1297,17 @@ Phase 10 documents the Meridian CD/GitOps model from the approved GitOps pull re
 - Argo Rollouts FAQ: https://argoproj.github.io/argo-rollouts/FAQ/
 
 
-## Management-cluster topology decision required
+## Management-cluster topology reconciliation
 
-This chapter uses `mgmt-nonprod` and `mgmt-prod` as Argo CD management-cluster names. Phase 5's baseline inventory instead names one `platform-hub` cluster in `shared-services/us-east-1`. The two descriptions are not yet reconciled.
+The PDF itself has a presentation inconsistency: its EKS inventory lists one `platform-hub` (Section 6.1, page 37), while its GitOps section specifies two environment-class hubs, `mgmt-nonprod` and `mgmt-prod` (Section 10.1, pages 62–63).
 
-Treat the two management-cluster names as **proposed topology**, not deployed infrastructure. Before creating Argo CD registrations or Terraform modules, obtain an architecture decision choosing either the Phase 5 shared hub or separate non-production/production hubs. Record the account and Region for each hub, environment isolation, IAM trust, cluster-scoped permissions, DR and recovery, upgrade ownership and operating cost. Update Phase 5's canonical inventory and this chapter in the same change.
+Use one hub for the practical lab and retain the two-hub model as the production target:
 
-Regardless of topology, enforce Argo CD AppProject source/destination/resource allowlists, least-privilege cluster credentials, explicit prune/self-heal policy, protected GitOps branches and an emergency recovery path. Canary analysis must fail closed on absent, stale or invalid telemetry; Phase 11 is the source of truth for the telemetry contract.
+| Target | Hub topology | Purpose |
+|---|---|---|
+| Practical lab | One `platform-hub` | One sandbox environment; lowest operational and cost overhead |
+| Production | `mgmt-nonprod` and `mgmt-prod` in `shared-services` | Separate non-production and production control planes; production hub manages all four production workload clusters |
+
+This resolves what to build first without rewriting the PDF's production design. Phase 5 and Phase 15 use the same distinction. The two-hub production topology still requires capacity, IAM trust, cluster registrations, backup/rebuild, access boundaries and cost validation before deployment.
+
+Regardless of hub count, enforce AppProject source/destination/resource allowlists, least-privilege cluster credentials, protected GitOps branches and an emergency recovery path. Canary analysis must fail closed when telemetry is absent, stale or invalid. Do not claim that either hub topology is deployed until its bootstrap and recovery tests have passed.
