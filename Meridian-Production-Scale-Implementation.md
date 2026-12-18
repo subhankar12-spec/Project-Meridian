@@ -2881,3 +2881,597 @@ Live acceptance tests required before production approval (not performed here):
 - [Amazon EKS ApplicationSets](https://docs.aws.amazon.com/eks/latest/userguide/argocd-applicationsets.html)
 - [Argo Rollouts ALB traffic management](https://github.com/argoproj/argo-rollouts/blob/master/docs/features/traffic-management/alb.md)
 - [Argo Rollouts Prometheus analysis](https://argo-rollouts.readthedocs.io/en/stable/analysis/prometheus/)
+
+
+---
+
+## 22. Data platform — transactional stores, event streaming, cache, search, lake and recovery
+
+**Purpose:** implement the data layer for a 10-million-user commerce platform without treating every workload as a database problem. Each store has one defined access pattern, owner, consistency model, scaling method, security boundary, backup method and recovery objective.
+
+**No-deploy boundary:** this section is an implementation reference. It does not create AWS resources, database schemas, topics, buckets, replication, secrets or Kubernetes objects. Resource sizes below preserve the blueprint's planning baseline; they must be load-tested and cost-checked before approval.
+
+### 22.1 Data architecture and ownership
+
+| Store | Bounded context / purpose | Primary Region | Standby / recovery | Data authority |
+|---|---|---|---|---|
+| Aurora PostgreSQL orders | Orders, order items, state history | us-east-1 | Aurora Global Database secondary | Orders service |
+| Aurora PostgreSQL inventory | Stock, reservations | us-east-1 | Aurora Global Database secondary | Inventory service |
+| Aurora PostgreSQL catalogue | Listings, sellers, prices | us-east-1 | Aurora Global Database secondary | Catalogue service |
+| Aurora PostgreSQL identity | User profiles, credentials, consent | us-east-1 | Aurora Global Database secondary | Identity service |
+| Aurora PostgreSQL payments | Payment intents, refunds, processor tokens | us-east-1, prod-payments account | Aurora Global Database secondary in payments account | Payments service |
+| DynamoDB | Carts, idempotency keys, rate-limit counters | Global table | us-west-2 replica | Owning service per table |
+| Valkey sessions-cart | Sessions and cart read-through | us-east-1 | Global Datastore secondary | Session/cart services |
+| Valkey hot-cache | Product pages, prices, promotions, search result cache | us-east-1 | Rebuildable / Global Datastore only where justified | Cache-aside clients |
+| OpenSearch | Product and seller search | us-east-1 | Cross-cluster replication or snapshot restore | Search indexing pipeline |
+| MSK | Order, inventory, catalogue and clickstream events | us-east-1 | MSK Replicator | Event producer owns event contract |
+| S3 | Media, lake, logs, backups and state | Service/account-owned buckets | CRR where specified | Data domain / platform owner |
+
+The database boundary is one Aurora cluster per bounded context, not one shared cluster for every microservice. The five clusters are separate security, scaling, backup and operational units. Payment data and its KMS keys, secrets, logs, network paths and backup copies remain in the payments account.
+
+**Source-of-truth rule:** Aurora or DynamoDB owns transactional state. Kafka transports events; it is not a substitute for the transaction database. Valkey and OpenSearch are derived/read-optimized stores and must be rebuildable from authoritative data or snapshots. S3 lake tables are analytical records, not the checkout transaction path.
+
+### 22.2 Sizing baseline from the blueprint
+
+| Component | Primary sizing baseline | Standby baseline / notes |
+|---|---|---|
+| Aurora orders | Writer db.r7g.4xlarge, 2 same-class readers, I/O-Optimized | Global Database secondary reader; promote and scale after incident |
+| Aurora inventory | Writer db.r7g.2xlarge, 2 readers | Global secondary |
+| Aurora catalogue | Writer db.r7g.2xlarge, 3 readers | Global secondary |
+| Aurora identity | Writer db.r7g.2xlarge, 2 readers | Global secondary |
+| Aurora payments | Writer db.r7g.2xlarge, 2 readers, I/O-Optimized | Isolated Global secondary in payments account |
+| RDS Proxy | One proxy per orders, catalogue and identity cluster, spread across 3 AZs | Recreate/validate proxy endpoints and IAM in DR |
+| Valkey sessions-cart | 3 shards × cache.r7g.xlarge, one primary + two replicas per shard | Global Datastore secondary |
+| Valkey hot-cache | 4 shards × cache.r7g.2xlarge, one primary + two replicas per shard | Rebuildable cache; warm after failover |
+| OpenSearch | 3 m7g.large.search dedicated masters; 6 r7g.2xlarge.search data nodes, 2/AZ; 12 primary shards, 2 replicas | Cross-cluster replication or restore |
+| MSK | 6 kafka.m7g.xlarge brokers, 2/AZ, replication factor 3, tiered storage | Replicator to standby cluster |
+| DynamoDB | On-demand global tables, TTL where suitable | Multi-Region replication |
+
+These are not universal AWS recommendations. They are the blueprint's event-safe starting assumptions. Recalculate from measured request rate, data size, write amplification, connection count, hot keys, partition skew, recovery capacity and failover headroom. Keep the surviving Region capable of carrying the committed recovery load; do not assume 30% standby compute can serve 100% traffic without a scale-up step.
+
+### 22.3 Terraform ownership and module boundaries
+
+Use Terraform for AWS data-plane resources and their IAM/network/encryption configuration. Use Argo CD for Kubernetes clients, migrations and ExternalSecret references. Application teams own logical schemas, table access patterns and event contracts; platform owns guardrails, backup policy and shared operational tooling.
+
+~~~text
+infra-live/
+  prod-apps/
+    us-east-1/
+      data/
+        aurora-orders/
+        aurora-inventory/
+        aurora-catalogue/
+        aurora-identity/
+        dynamodb/
+        valkey/
+        opensearch/
+        msk/
+        s3-lake/
+    us-west-2/
+      data-recovery/
+  prod-payments/
+    us-east-1/data/aurora-payments/
+    us-west-2/data-recovery/aurora-payments/
+  backup-vault/
+    backup-policies/
+    vault-lock/
+infra-modules/
+  aurora-postgresql/
+  dynamodb-global-table/
+  elasticache-valkey/
+  opensearch-domain/
+  msk-cluster/
+  s3-secure-bucket/
+  backup-plan/
+~~~
+
+Each live stack has a separate state key, execution role, KMS key policy and account boundary. Avoid a single monolithic Terraform state for all data services. Pin AWS provider and module versions in lockfiles; validate resource arguments against those exact versions. Do not let application CI modify database infrastructure.
+
+### 22.4 Aurora PostgreSQL — cluster contract
+
+Each cluster uses private DB subnets across three AZs, no public accessibility, TLS enforcement, a customer-managed KMS key, deletion protection, backup retention and Performance Insights. Security groups allow the DB port only from the corresponding service workload security group or RDS Proxy. Do not use broad VPC CIDRs as the database ingress rule.
+
+Illustrative Terraform pattern for a cluster module (input names are the module's interface, not a claim that these are direct AWS provider arguments):
+
+~~~hcl
+module "orders_aurora" {
+  source = "git::https://github.com/meridian/infra-modules.git//aurora-postgresql?ref=v1.4.0"
+
+  name                    = "meridian-orders"
+  database_name           = "orders"
+  engine_version          = var.approved_aurora_postgresql_version
+  instance_class          = "db.r7g.4xlarge"
+  reader_instance_classes = ["db.r7g.4xlarge", "db.r7g.4xlarge"]
+  subnet_ids              = module.network.database_subnet_ids
+  security_group_ids      = [aws_security_group.orders_db.id]
+  kms_key_arn             = aws_kms_key.orders_db.arn
+  storage_mode            = "io-optimized"
+
+  backup_retention_days   = 35
+  deletion_protection     = true
+  copy_tags_to_snapshot   = true
+  performance_insights    = true
+  performance_retention   = 31
+  enhanced_monitoring     = 10
+
+  global_database = {
+    enabled                = true
+    secondary_region       = "us-west-2"
+    secondary_reader_class = "db.r7g.4xlarge"
+  }
+}
+~~~
+
+The module must create the cluster, writer and readers, subnet group, parameter group, log exports, monitoring role, alarms, KMS grants, proxy integration where applicable, backup settings and Global Database secondary. Keep primary and secondary Region stacks separate: the secondary resource lifecycle must not accidentally recreate or replace the primary cluster.
+
+Cluster parameter group baseline (validate parameter names and apply methods against the selected Aurora PostgreSQL major version):
+
+~~~hcl
+resource "aws_rds_cluster_parameter_group" "orders" {
+  name   = "meridian-orders-pg16"
+  family = "aurora-postgresql16"
+
+  parameter {
+    name         = "rds.force_ssl"
+    value        = "1"
+    apply_method = "immediate"
+  }
+  parameter {
+    name         = "log_min_duration_statement"
+    value        = "500"
+    apply_method = "immediate"
+  }
+  parameter {
+    name         = "idle_in_transaction_session_timeout"
+    value        = "60000"
+    apply_method = "immediate"
+  }
+  parameter {
+    name         = "statement_timeout"
+    value        = "15000"
+    apply_method = "immediate"
+  }
+  parameter {
+    name         = "shared_preload_libraries"
+    value        = "pg_stat_statements"
+    apply_method = "pending-reboot"
+  }
+}
+~~~
+
+Do not blindly apply the same parameter group to all five databases. Tune statement timeouts, logging and connection behavior per workload; measure query plans and lock contention. Avoid logging credentials, payment data, personal data or full SQL bind values.
+
+**Storage choice:** I/O-Optimized for orders and payments as the blueprint's write-heavy/high-consequence stores; Standard for read-heavy catalogue. Review actual I/O cost share periodically; the blueprint suggests revisiting if I/O exceeds roughly 25% of database spend. Inventory sizing is governed by hot-row contention and reservation correctness, not simply total row count.
+
+### 22.5 Connection management — prevent connection storms
+
+The blueprint warns that 550 pods with a default Hikari pool of 10 would create 5,500 connections at normal peak, rising to 16,000 during a 3x event. That can exhaust PostgreSQL connections even when queries are fast.
+
+Use RDS Proxy for orders, catalogue and identity, and small application pools. The payments path uses a separately designed connection policy inside the payments account; do not assume it inherits a proxy that the blueprint did not specify.
+
+~~~yaml
+spring:
+  datasource:
+    url: jdbc:postgresql://ORDERS_PROXY_ENDPOINT:5432/orders
+    hikari:
+      maximum-pool-size: 8
+      minimum-idle: 2
+      connection-timeout: 2000
+      max-lifetime: 1500000
+      leak-detection-threshold: 20000
+  jpa:
+    properties:
+      hibernate.jdbc.time_zone: UTC
+~~~
+
+This is a per-pod starting point, not a fixed value for every service. Calculate the fleet-wide maximum:
+
+**maximum application connections = replicas × pool maximum**
+
+Then model proxy multiplexing, transaction pinning, reader endpoints, background jobs, migrations and failover. A connection proxy cannot multiplex every session feature or long-running transaction. Monitor client connections, database connections, borrow latency, queue depth, connection pinning and rejected connections.
+
+Operational controls:
+- Use writer endpoint for writes and reader endpoint only for queries safe against replica lag.
+- Keep transactions short; never hold a DB transaction while calling an external payment or shipping API.
+- Use bounded retries with jitter only for transient failures; never retry a non-idempotent write blindly.
+- Set statement and lock timeouts. Set application request deadlines shorter than upstream timeouts.
+- Use PgBouncer only if its transaction/session semantics are understood; do not stack proxies without a reason.
+- Migrations use a separate, short-lived database role and a serialized deployment job.
+- Application roles have only required schema/table privileges; no superuser, rds_superuser or DDL in normal runtime.
+
+### 22.6 Database authentication, secrets and rotation
+
+Use Secrets Manager for application credentials and External Secrets Operator to project them into the namespace. Secrets are not stored in Git, image layers, Helm values or Terraform state as plaintext. Prefer managed master credentials where supported; application credentials remain separate least-privilege database users.
+
+~~~sql
+-- Illustrative orders runtime role; execute through controlled DBA migration.
+CREATE ROLE orders_app LOGIN;
+GRANT CONNECT ON DATABASE orders TO orders_app;
+GRANT USAGE ON SCHEMA app TO orders_app;
+GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA app TO orders_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA app TO orders_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA app
+  GRANT SELECT, INSERT, UPDATE ON TABLES TO orders_app;
+~~~
+
+Do not grant DELETE unless the service's data lifecycle requires it. Do not give the application role DDL. Database grants and default privileges need owner-role testing: PostgreSQL default privileges are scoped to the role creating future objects.
+
+Rotation runbook:
+1. Create/rotate a credential in Secrets Manager using the supported RDS rotation mechanism or a tested custom rotation Lambda.
+2. Validate the new credential against a separate test connection.
+3. Update the secret version; ESO refreshes the Kubernetes projection.
+4. Applications reload credentials safely or roll pods in a controlled sequence.
+5. Confirm old sessions drain and new sessions authenticate.
+6. Revoke the old credential only after a measured overlap period.
+7. Alert on rotation failure, stale secret version and authentication errors.
+
+The blueprint's 30-day rotation interval is a target policy, not permission to rotate without testing application reload behavior. Keep break-glass DBA credentials separate, time-bound and audited.
+
+### 22.7 Schema migration — expand, migrate, contract
+
+Use Flyway (or one centrally approved migration framework) as a dedicated Kubernetes Job associated with the release. The job obtains a migration-only database role from Secrets Manager. It is not the application runtime identity.
+
+~~~sql
+-- Release N: additive change; old and new app versions both work.
+ALTER TABLE app.orders ADD COLUMN fulfillment_state varchar(32);
+
+-- Backfill in bounded batches using a resumable job, not one giant transaction.
+-- Release N+1: application writes/reads the new field with compatibility fallback.
+-- Release N+2: after old pods and rollback window are gone, remove old representation.
+~~~
+
+Rules:
+- Expand first; deploy code compatible with both schemas; backfill in bounded batches; switch reads/writes; contract only in a later release.
+- Avoid table rewrites, long exclusive locks and unbounded index builds during peak.
+- Use CREATE INDEX CONCURRENTLY where supported; migration framework must account for PostgreSQL's transaction restrictions.
+- Every migration has timeout, lock_timeout, statement_timeout, expected duration, rollback/forward-fix plan and owner.
+- Never assume application rollback can reverse a destructive schema migration.
+- Do not run migrations concurrently in every Region. In active-passive, migrate the authoritative primary and verify Global Database replication before enabling the new code in standby.
+- Payment schema changes require payment owner and security review.
+
+### 22.8 DynamoDB — table and key design
+
+Use on-demand capacity for spiky carts, idempotency and rate-limit traffic as in the blueprint. Global tables replicate to us-west-2. Enable PITR, encryption with customer-managed KMS keys where required, deletion protection and TTL only for records with a real expiry policy.
+
+Example table contracts:
+
+| Table | Partition key | Sort key | Purpose / access pattern |
+|---|---|---|---|
+| carts | customer_id | cart_id | Read/update a customer's active carts |
+| idempotency | scope#idempotency_key | operation | Return prior result for a retried operation |
+| rate-limits | subject#window | counter | Bounded counter; shard hot keys if measured |
+| session-index (only if needed) | session_id | created_at | Lookup session metadata |
+
+Avoid hot partitions such as one constant partition key for all customers or a single global counter. Add GSIs only for demonstrated query patterns; every GSI adds write/storage cost and consistency trade-offs. Use sparse indexes for optional access patterns. Project only required attributes.
+
+Illustrative Terraform table pattern:
+
+~~~hcl
+resource "aws_dynamodb_table" "idempotency" {
+  name         = "meridian-idempotency"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "pk"
+  range_key    = "sk"
+
+  attribute {
+    name = "pk"
+    type = "S"
+  }
+  attribute {
+    name = "sk"
+    type = "S"
+  }
+
+  ttl {
+    attribute_name = "expires_at"
+    enabled        = true
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = aws_kms_key.dynamodb.arn
+  }
+
+  deletion_protection_enabled = true
+}
+~~~
+
+This table example is a single-Region table pattern; Global Table replicas, stream settings, replica KMS keys and provider-specific replica configuration belong in the multi-Region module. Validate the exact provider schema version before use.
+
+Idempotency behavior:
+1. Client sends a stable idempotency key for one logical operation.
+2. Service conditionally creates the record with request hash, status and result reference.
+3. A duplicate request with the same key and same request hash returns the original result.
+4. Same key with a different request hash is rejected as conflict.
+5. Expired records are eligible for TTL deletion; TTL deletion is asynchronous, so application logic checks expires_at itself.
+6. For payment/order operations, transactionally couple idempotency record and business state where feasible. A TTL table alone does not guarantee exactly-once external side effects.
+
+Global tables are multi-Region active-active at the storage layer, not a magical global transaction. Concurrent writes to the same item can conflict under the configured consistency mode. Choose one writer Region per business entity or implement explicit conflict resolution and idempotency. During a regional incident, route clients to the healthy Region, monitor replication, and prevent stale clients from continuing writes to the old Region. Test global-table behavior and recovery semantics before promising zero data loss.
+
+### 22.9 Valkey — cache tiers and correctness
+
+Separate two cache clusters by purpose.
+
+| Cluster | Blueprint baseline | Data policy |
+|---|---|---|
+| sessions-cart | 3 shards × cache.r7g.xlarge, one primary + two replicas per shard | Session/cart read-through; Global Datastore secondary |
+| hot-cache | 4 shards × cache.r7g.2xlarge, one primary + two replicas per shard | Product/price/promo/search cache; disposable and rebuildable |
+
+Cache-aside pattern:
+1. Read from Valkey.
+2. On miss, read the authoritative store.
+3. Populate with bounded TTL and jitter.
+4. On update, commit authoritative transaction first, then invalidate/update cache through an outbox/event.
+5. Treat cache as stale/optional; never make cache availability a prerequisite for durable order correctness.
+
+Rules:
+- Do not cache payment authorization outcomes as authoritative state.
+- Use per-key TTLs; jitter expiration to avoid synchronized stampedes.
+- Add request coalescing/single-flight for expensive hot keys.
+- Apply bounded retries and circuit breakers; fail open to source only when the source can handle the load.
+- Protect against cache penetration with validated negative caching where safe.
+- Use versioned keys or event-driven invalidation for price/promotion correctness.
+- Never use KEYS or unbounded scans in production request paths; use bounded SCAN for maintenance.
+- Use TLS, AUTH/ACL, private subnets, customer-managed KMS encryption at rest and a dedicated security group.
+- Monitor evictions, memory fragmentation, hit ratio, command latency, replication lag, CPU and hot shards.
+- Warm caches deliberately after failover. Do not assume the secondary contains every hot key or that all cached data is fresh.
+
+Global Datastore replication is asynchronous. The sessions cluster has a seconds-level RPO target; cart durability must still be guaranteed by its authoritative data store, not cache replication.
+
+### 22.10 OpenSearch — search index as a derived view
+
+Blueprint baseline: three dedicated m7g.large.search masters and six r7g.2xlarge.search data nodes, two data nodes per AZ, 12 primary shards and two replicas. About 270 GB primary data is the planning target. Validate shard size, segment count, heap, query profile and ingest throughput; do not keep 12 shards forever if actual index volume changes materially.
+
+Index pipeline:
+- Catalogue transaction commits to Aurora.
+- Transactional outbox emits a durable CatalogueChanged event.
+- MSK carries the event; an idempotent indexer transforms it and writes to OpenSearch.
+- Periodic reconciliation compares source-of-truth records and index documents.
+- Full reindex builds a versioned index, validates document counts and representative queries, then atomically switches an alias.
+
+~~~text
+Aurora catalogue
+   └── transactional outbox
+         └── MSK catalogue topic
+               └── indexer consumer group
+                     └── OpenSearch catalogue-vN
+                           └── alias: catalogue-read
+~~~
+
+Use aliases for zero/low-downtime reindex. Never let application services write directly to the search index as the only copy of catalogue data. Consumers must tolerate duplicate and out-of-order events; compare entity version or event sequence before applying an update.
+
+Security and operations:
+- Private VPC endpoints, TLS, fine-grained access control and IAM roles for service access.
+- Separate indexer write role from search API read roles.
+- No wildcard domain access policy.
+- Snapshots hourly to an encrypted S3 repository; replicate snapshot bucket to us-west-2.
+- Cross-cluster replication is asynchronous; monitor follower lag and shard health.
+- Monitor JVM pressure, CPU, free storage, search latency, rejected requests, indexing latency, shard skew and cluster red/yellow status.
+- Reindex is a recovery option, not an excuse to omit snapshots or test restores.
+
+### 22.11 MSK — event backbone and delivery semantics
+
+Blueprint baseline: six kafka.m7g.xlarge brokers, two per AZ, replication factor 3, tiered storage. Expected throughput is about 15 MB/s average and 45 MB/s event peak. Validate broker disk/network, partition count, request rate, retention, compression and consumer fan-out under replay load.
+
+Topic ownership and baseline policy:
+
+| Topic | Producer owner | Consumer examples | Contract |
+|---|---|---|---|
+| orders.events.v1 | Orders | Inventory, fulfilment, analytics | Order lifecycle events |
+| inventory.events.v1 | Inventory | Catalogue availability, checkout | Reservation/stock changes |
+| catalogue.events.v1 | Catalogue | Search indexer, cache invalidator | Product/listing changes |
+| clickstream.v1 | Edge/event collector | Firehose, analytics | High-volume behavioral events |
+
+Topic names and examples are logical contracts; finalize exact partition counts, retention and payload schemas from measured load. Use a schema registry or equivalent compatibility gate. Enforce backward-compatible schema evolution and reject incompatible producer changes in CI.
+
+Producer/consumer requirements:
+- Producers use idempotence and appropriate acknowledgements; replication factor 3 and min.insync.replicas=2 for critical topics.
+- Consumers commit offsets only after durable processing; use bounded retries and a dead-letter/re-drive design.
+- Delivery is at-least-once in common failure paths. Consumers must be idempotent; do not promise exactly-once across Aurora, Kafka and external payment APIs.
+- Use the transactional outbox to atomically commit business state and event intent in Aurora; publish from an outbox relay/CDC connector.
+- Keep payment-sensitive events in the payments boundary or publish only tokenized/minimized facts to shared topics after security review.
+- Partition by aggregate key (e.g. order ID) when per-aggregate ordering matters; avoid a single global partition key.
+- Set retention based on replay and regulatory requirements. Tiered storage is not a substitute for a tested archival and replay policy.
+- Use TLS in transit, encryption at rest, IAM/SASL authentication and topic-level ACLs. Separate producer and consumer roles.
+
+### 22.12 Cross-Region event replication
+
+Use MSK Replicator for the order and inventory topics to the us-west-2 standby cluster. Define topic allowlists, consumer group offset synchronization behavior, replication lag alarms, schema compatibility and failover ownership. Do not mirror every topic by default; clickstream can be replayed from source or lake depending on the business need.
+
+Failover must prevent split-brain producers:
+1. Incident commander declares primary Region unavailable.
+2. Stop or fence producers in the old Region when possible.
+3. Confirm target topic replication/lag and select recovery point.
+4. Promote consumers and producers in us-west-2 using the approved GitOps change.
+5. Resume processing with idempotent consumers and reconciliation.
+6. On failback, establish replication direction and reconcile duplicates before resuming primary.
+
+A replicated topic may contain duplicates or lag. Event IDs, aggregate sequence numbers and consumer deduplication are part of the event contract. Never infer successful order processing solely from a Kafka offset.
+
+### 22.13 S3 — buckets, lake layout and lifecycle
+
+Use separate buckets and KMS keys by data class and account. Block all public access, enforce TLS, enable versioning where recovery requires it, use Object Lock for immutable logs/backups, and write access logs to a separate security-owned destination.
+
+| Bucket / class | Content | Protection / lifecycle |
+|---|---|---|
+| meridian-media-prod | Product images, CloudFront origin | Private origin access, CRR to us-west-2, Intelligent-Tiering after 30 days |
+| meridian-lake-raw | Clickstream and CDC from Firehose/MSK | Iceberg tables; 13 months hot then Glacier Instant Retrieval per approved retention |
+| meridian-lake-curated | Cleaned, conformed analytics datasets | Partitioned Iceberg, catalogued in Glue |
+| meridian-audit-logs | Security and access logs | Object Lock, separate security account |
+| meridian-backup-export | Database exports and backup artifacts | Restricted writer, immutable retention, CRR |
+| Terraform state buckets | State by account/environment | Versioning, KMS, lock mechanism, strict state access; never mix with application data |
+
+Data lake path convention:
+
+~~~text
+s3://meridian-lake-raw/
+  source=clickstream/
+    event_date=YYYY-MM-DD/hour=HH/
+  source=orders-cdc/
+    event_date=YYYY-MM-DD/hour=HH/
+  source=inventory-cdc/
+    event_date=YYYY-MM-DD/hour=HH/
+~~~
+
+Use Parquet with compression for analytical files and Apache Iceberg table metadata for schema evolution, snapshots and partition evolution. Avoid tiny files: buffer Firehose/stream delivery to sensible object sizes and compact through scheduled jobs. Partition by query predicates such as event date and source; do not partition by high-cardinality user IDs.
+
+Pipeline:
+1. MSK/Firehose delivers raw events to the raw bucket.
+2. Glue Data Catalog registers table metadata.
+3. Validation jobs check schema, duplicates, late arrivals and PII classification.
+4. Curated jobs transform into Iceberg tables.
+5. Athena/approved analytics reads curated data through Lake Formation permissions.
+6. Retention/lifecycle transitions data according to classification and legal hold.
+7. Data quality and pipeline lag metrics alert the owning team.
+
+Do not send payment credentials, authentication secrets or unnecessary personal data to clickstream. Tokenize or redact at collection. Apply Lake Formation/table/column controls and separate analyst roles. S3 object prefixes alone are not a sufficient data authorization boundary.
+
+### 22.14 Backup, immutability and restore testing
+
+Cross-Region replication is not backup: deletion, corruption or malicious writes can replicate. The blueprint therefore adds an isolated backup-vault account with AWS Backup, Vault Lock and daily copies. The production account must not be able to delete or shorten retention of protected recovery points.
+
+| Store | Local protection | Cross-Region | Target RPO / RTO from blueprint |
+|---|---|---|---|
+| Aurora | PITR 35 days + daily snapshot | Global Database secondary + backup copy | Seconds (typically under 1s lag); managed switchover 1–5 min, unplanned decision-inclusive 15–30 min |
+| DynamoDB | PITR 35 days | Global table | Seconds; client failover to healthy Region subject to write/conflict policy |
+| Valkey sessions-cart | Daily snapshot | Global Datastore | Seconds for session replication; about 10 min recovery |
+| Valkey hot-cache | Rebuild from source | Optional | Cache is disposable; warm after restore |
+| OpenSearch | Hourly snapshot to S3 | Replicated snapshot bucket / CCR | About 1h RPO; 60–90 min restore/rebuild target |
+| MSK | RF=3 across AZs | MSK Replicator | Seconds to minutes replication; about 10 min service recovery |
+| S3 | Versioning, Object Lock where required | CRR + Replication Time Control for designated buckets | 15 min target for buckets configured with RTC |
+
+AWS Backup policy baseline:
+- Daily snapshots, 35-day retention for Tier 0/1; monthly recovery points retained for one year where required.
+- Copy cross-Region to us-west-2 and cross-account into the isolated backup-vault account.
+- Vault Lock compliance mode only after retention/legal requirements and recovery procedures are approved; compliance mode is intentionally difficult or impossible to reverse during the lock period.
+- Deny production roles access to delete backup vaults, recovery points, backup plans or Vault Lock settings.
+- Keep backup administrator access separate, MFA-protected and monitored.
+- Enable PITR for Aurora and DynamoDB within the configured recovery window.
+- S3 versioning and Object Lock for critical logs/backups; validate retention and legal holds.
+
+**Restore test schedule**
+- Weekly: restore latest Aurora snapshot into isolated staging/recovery account; validate schema, row counts, checksums and application smoke tests.
+- Monthly: test DynamoDB point-in-time restore, S3 object recovery, OpenSearch snapshot restore and Valkey recovery.
+- Quarterly: full Region failover exercise including Aurora promotion, MSK producer/consumer switch, EKS scale-up, secrets/KMS access, DNS/routing and customer synthetic checkout.
+- Every exercise records measured RPO/RTO, missing/duplicate events, manual steps, approver and remediation owner.
+- A successful backup job is not evidence of a successful restore.
+
+Blueprint example: an orders database around 4 TB is expected to restore in approximately 45–60 minutes. Treat this as a planning estimate; record measured restore duration for the chosen engine version, instance class, Region and data volume.
+
+### 22.15 Regional failover — data-plane sequence
+
+Meridian is active-passive. Do not implement active-active writes for orders/inventory merely to reduce recovery time; consistency and duplicate side effects are higher risk than the blueprint's 30-minute Tier 0 RTO.
+
+1. Incident commander declares regional failure and authorizes failover; this is a human decision.
+2. Fence or stop writes in us-east-1 where possible to prevent split-brain.
+3. Confirm Aurora Global Database lag and promote the secondary using the approved managed failover procedure. Payments owner confirms processor/in-flight authorization state before resuming payment writes.
+4. Confirm DynamoDB global-table replication and apply the Region write-ownership policy.
+5. Switch MSK producers/consumers to replicated topics; reconcile offsets, event IDs and aggregate sequence numbers.
+6. Validate Valkey Global Datastore state; warm hot-cache from source data.
+7. Verify OpenSearch follower/index health or restore from S3 snapshot.
+8. Verify S3 CRR completion for required object prefixes and KMS decrypt access.
+9. Apply pre-reviewed GitOps scale-up in us-west-2 (standby is about 30% of primary compute).
+10. Route CloudFront origins/traffic through Route 53 Application Recovery Controller routing control or the approved routing mechanism; use the documented 60-second DNS TTL plan where relevant.
+11. Run synthetic login, browse, cart, checkout, order status and payment checks.
+12. Declare service restored only after business and technical health checks pass.
+
+Failback is a separate planned change. Rebuild the former primary, re-establish replication in the intended direction, reconcile writes and event streams, test, then schedule controlled traffic return. Never automatically fail back immediately after a Region recovers.
+
+### 22.16 Database and data-service observability
+
+Every store has service-level dashboards, capacity signals, data correctness signals and actionable runbooks.
+
+| Store | Critical signals | Page / ticket examples |
+|---|---|---|
+| Aurora | CPU, memory, free storage, connections, proxy borrow latency, replica lag, deadlocks, slow queries, failover events | Connection exhaustion, replica lag, storage risk, elevated transaction errors |
+| DynamoDB | Throttles, consumed capacity, hot partition indicators, system errors, replication latency, conditional failures | Sustained throttling, global replication lag, unexpected write conflicts |
+| Valkey | Memory, evictions, hit ratio, p99 command latency, replication lag, hot shard, failover | Eviction surge, primary failover, cache stampede |
+| OpenSearch | Cluster status, JVM pressure, free storage, rejected requests, shard skew, indexing/search latency, follower lag | Red cluster, disk watermark, sustained query/indexing regression |
+| MSK | Under-replicated partitions, offline partitions, broker disk, bytes in/out, consumer lag, request latency, replication lag | Under-replicated partitions above zero; Tier 0 consumer lag rising for 10 minutes |
+| S3/lake | Replication pending bytes/time, failed replication, object age, delivery lag, Glue job failures, data quality failures | CRR SLA breach, pipeline freshness breach, failed compaction/quality run |
+
+Define alerts from service SLOs and measured baselines, not generic CPU thresholds alone. Every alert links to a runbook and has an owner. Alert on data freshness and correctness as well as infrastructure health.
+
+### 22.17 Data access, privacy and compliance guardrails
+
+- Separate production data from dev/staging/perf. Use synthetic or irreversibly masked data outside production.
+- Payment data remains in the payments account; never replicate payment secrets or raw sensitive payloads into shared analytics without approved minimization and controls.
+- Use IAM database authentication for supported human/admin access where appropriate; application DB users remain least privilege and rotated.
+- Use distinct KMS keys for Aurora clusters, DynamoDB tables, Valkey, OpenSearch, MSK, S3 and backup vaults. Key policies permit only required service roles and security administrators.
+- Enable CloudTrail data events for sensitive S3 buckets and relevant DynamoDB tables where justified; route audit logs to the security account.
+- Apply data classification, retention, deletion and legal-hold policies. TTL is not a compliance deletion guarantee because expiration is asynchronous.
+- Mask/tokenize personal and payment-related fields before analytics ingestion. Restrict Lake Formation access at database/table/column/row levels as appropriate.
+- Do not use production snapshots to seed developer environments without an approved de-identification pipeline.
+- Break-glass DBA access is time-bound, approved, recorded and reviewed.
+
+### 22.18 No-deploy validation and acceptance criteria
+
+Static validation (no AWS credentials):
+- Validate Terraform formatting, provider lockfiles, module versions and plan schema.
+- Check all database subnet groups are private and span required AZs.
+- Reject public DB endpoints and security groups open to 0.0.0.0/0 or broad VPC ranges.
+- Assert one Aurora cluster per bounded context and payments account isolation.
+- Assert KMS encryption, deletion protection, backup retention and log exports.
+- Validate DB role grants: no runtime superuser/DDL and no unapproved DELETE.
+- Calculate maximum app connection count from pod replicas × pool size; compare against proxy/cluster limits.
+- Validate migration jobs are serialized, use migration-only credentials and follow expand/contract policy.
+- Check DynamoDB keys, TTL semantics, PITR, encryption and global replica configuration.
+- Test idempotency behavior for duplicate and conflicting request hashes.
+- Assert cache clients have TTLs, bounded timeouts and source-of-truth fallback; reject payment correctness depending on cache.
+- Validate OpenSearch index templates, shard policy, aliases, snapshot repository and role separation.
+- Validate MSK topic ACLs, replication factor, min ISR, schema compatibility and consumer idempotency fixtures.
+- Check S3 public access block, TLS policy, KMS, versioning, Object Lock, lifecycle and replication rules.
+- Verify lake schemas, PII classification, partition strategy, compaction and Lake Formation grants.
+- Assert backup vault is cross-account, immutable under approved lock policy and inaccessible to production deletion roles.
+- Validate runbook ownership, restore cadence and RPO/RTO measurement fields.
+
+Live acceptance tests required before production:
+- Load-test Aurora writer/readers and proxy at normal and 3x event load, including one-AZ loss and writer failover.
+- Demonstrate no connection storm when 550 pods scale and validate proxy pinning/borrow latency.
+- Run concurrent inventory reservation tests to prove no oversell under hot-key contention.
+- Verify payment DB isolation and credential rotation without service interruption.
+- Test DynamoDB hot-key behavior, idempotency replay, TTL handling and cross-Region conflict recovery.
+- Fail over Valkey Global Datastore and verify session recovery; prove carts remain correct from durable storage.
+- Rebuild OpenSearch from snapshot and from catalogue events; compare document counts and representative query quality.
+- Kill MSK brokers, replay consumer offsets and validate duplicate-safe outbox processing.
+- Restore S3 objects and Iceberg tables; validate retention, Object Lock and replication.
+- Restore Aurora to isolated account and measure time; test backup-vault recovery with production credentials denied.
+- Execute full Region failover and failback with business synthetic checks.
+- Verify the measured RPO/RTO meets Tier 0/1 objectives; record evidence and remediation.
+
+### 22.19 Increment 5 completion gate
+
+- Five Aurora bounded-context clusters are isolated and correctly owned; payments stays in prod-payments.
+- Writer/readers, I/O mode, proxy, parameter groups and monitoring match the approved workload profiles.
+- Fleet connection math and proxy behavior are load-tested; Hikari pools remain bounded.
+- Secrets rotation and migration role separation are tested.
+- Expand/migrate/contract schema process supports safe application rollback.
+- DynamoDB access patterns, idempotency, hot-key controls, PITR and Global Table semantics are tested.
+- Valkey is treated as a cache/session layer, never the durable order/payment authority.
+- OpenSearch is rebuildable from events/source and has tested snapshots.
+- MSK topic contracts, outbox, consumer idempotency, replication and failover are tested.
+- S3 lake, Iceberg, Glue/Athena, lifecycle, data governance and PII controls are implemented.
+- Cross-account immutable backups and recurring restore drills meet measured objectives.
+- Full active-passive data-plane failover and failback are rehearsed.
+- No AWS resources, database writes, buckets, tables, topics, snapshots or live recovery actions were created or executed by this documentation increment.
+
+**Status:** data-store architecture, ownership, baseline sizing, implementation patterns, security, backup, restore, failover and acceptance gates documented. The Terraform snippets are illustrative module contracts unless stated otherwise; they have not been provider-validated or applied. Load tests, restore tests, replication measurements and live DR drills remain outstanding.
+
+### 22.20 Primary references
+
+- [Amazon Aurora Global Database](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database.html)
+- [Amazon RDS Proxy](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy.html)
+- [Aurora PostgreSQL parameter groups](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraPostgreSQL.Reference.ParameterGroups.html)
+- [Amazon DynamoDB global tables](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/GlobalTables.html)
+- [DynamoDB point-in-time recovery](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/PointInTimeRecovery.html)
+- [ElastiCache Global Datastore](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Redis-Global-Datastore.html)
+- [Amazon OpenSearch Service cross-cluster replication](https://docs.aws.amazon.com/opensearch-service/latest/developerguide/replication.html)
+- [Amazon MSK Replicator](https://docs.aws.amazon.com/msk/latest/developerguide/msk-replicator.html)
+- [Amazon MSK IAM access control](https://docs.aws.amazon.com/msk/latest/developerguide/iam-authentication.html)
+- [Amazon S3 replication time control](https://docs.aws.amazon.com/AmazonS3/latest/userguide/replication-time-control.html)
+- [AWS Backup Vault Lock](https://docs.aws.amazon.com/aws-backup/latest/devguide/vault-lock.html)
+- [AWS Lake Formation permissions](https://docs.aws.amazon.com/lake-formation/latest/dg/lf-permissions-reference.html)
