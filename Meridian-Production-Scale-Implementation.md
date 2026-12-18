@@ -4287,6 +4287,28 @@ resource "aws_wafv2_web_acl" "edge" {
 }
 ~~~
 
+WAF logs are delivered to a pre-created Kinesis Data Firehose stream whose name uses the required AWS WAF logging prefix. The destination bucket must enforce encryption, retention and restricted access.
+
+~~~hcl
+resource "aws_wafv2_web_acl_logging_configuration" "edge" {
+  provider                = aws.cloudfront
+  resource_arn            = aws_wafv2_web_acl.edge.arn
+  log_destination_configs = [var.waf_firehose_arn]
+
+  redacted_fields {
+    single_header {
+      name = "authorization"
+    }
+  }
+
+  redacted_fields {
+    single_header {
+      name = "cookie"
+    }
+  }
+}
+~~~
+
 Observe for at least seven representative days. Review sampled requests and full WAF logs, add narrowly scoped exclusions with owners and expiry dates, then move rules from count to enforcement in separate reviewed changes. Add targeted Bot Control only after its scope, pricing and false-positive process are approved. Do not put all checkout traffic behind a newly blocking policy in one change.
 
 ### 25.4 Private ALB and CloudFront VPC origin
@@ -4397,6 +4419,11 @@ resource "aws_shield_protection" "cloudfront" {
 resource "aws_shield_protection" "public_zone" {
   name         = "meridian-public-hosted-zone"
   resource_arn = var.public_hosted_zone_arn
+}
+
+resource "aws_shield_protection" "internal_alb" {
+  name         = "meridian-prod-apps-internal-alb"
+  resource_arn = var.internal_alb_arn
 }
 ~~~
 
