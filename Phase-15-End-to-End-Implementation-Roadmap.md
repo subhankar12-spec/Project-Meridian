@@ -75,7 +75,7 @@ The blueprint explicitly describes these values as design assumptions rather tha
 
 There are two roadmaps in this project, and they must not be confused:
 
-- **The project documentation roadmap** is the permanent 18-phase sequence, Phase 0 through Phase 17, defined in `Instruction.txt`.
+- **The project documentation roadmap** is the permanent 18-phase sequence in this repository: Phase 0 through Phase 17. The README provides navigation; this document describes the end-to-end delivery stages.
 - **The blueprint delivery roadmap** uses six delivery stages numbered 0 through 5: Foundations, Platform, Data and first services, Hardening and compliance, Resilience and scale, and Operate and improve.
 
 This chapter preserves the official 18-phase names. The six blueprint stages are delivery workstreams that consume the capabilities documented in Phases 0–14; they do not create, rename or replace any project phase.
