@@ -1538,3 +1538,661 @@ Retain plan, route diff, attachment IDs, policy diff, approvers, validation outp
 - [Route 53 Resolver DNS Firewall](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resolver-dns-firewall-vpc-protections.html)
 - [Terraform AWS provider — VPC Flow Logs](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/flow_log)
 - [AWS RAM resource sharing](https://docs.aws.amazon.com/ram/latest/userguide/working-with-sharing.html)
+
+
+---
+
+## 20. EKS foundation — cluster fleet, identity, compute and operations
+
+**Scope:** implement the eight-cluster EKS fleet from the blueprint. This section documents the cluster baseline and representative Terraform/Kubernetes configuration. It is not a request to create clusters. No AWS resources or Kubernetes objects are deployed.
+
+### 20.1 Cluster fleet and ownership
+
+| Cluster | Account | Region | Purpose | Capacity intent |
+|---|---|---|---|---|
+| platform-hub | shared-services | us-east-1 | Two isolated Argo CD hub installations and shared platform controllers | Small, stable, on-demand |
+| dev | dev | us-east-1 | Developer integration | Elastic, cost-controlled |
+| staging | staging | us-east-1 | Release rehearsal and production-like validation | Production-compatible, smaller |
+| perf | perf | us-east-1 | Load, soak and capacity tests | Dedicated, scheduled |
+| prod-apps-use1 | prod-apps | us-east-1 | Non-payment production services | ~70 steady nodes, up to ~170 event envelope |
+| prod-apps-usw2 | prod-apps | us-west-2 | Warm standby for non-payment services | ~20 nodes |
+| prod-pay-use1 | prod-payments | us-east-1 | Payment, wallet and refund services | ~12 nodes |
+| prod-pay-use2 | prod-payments | us-west-2 | Payment DR | ~6 nodes |
+
+The eight-cluster count and node estimates are planning inputs, not measured capacity. Standardize cluster suffixes in the machine-readable inventory before generating resources. Validate the numbers with workload requests, pod density, load tests and actual instance limits.
+
+**Ownership boundaries**
+
+- Terraform layer 20-eks owns the EKS control plane, cluster security group, KMS encryption, access entries, managed system node group, EKS add-ons, Pod Identity associations and Karpenter bootstrap dependencies.
+- Karpenter owns EC2 capacity for its NodePools; it does not own the EKS control plane or system node group.
+- Argo CD owns Kubernetes add-ons and workloads after bootstrap handoff. Terraform must not continuously fight Argo CD for the same Kubernetes objects.
+- Application squads own Deployments, Services, HPAs, PDBs and service-specific Pod Identity permissions within their namespaces.
+- Platform SRE owns cluster-wide policy, admission, CNI, node provisioning and cluster lifecycle.
+- Payments has separate account, cluster, IAM roles, KMS keys, ECR access policy and network boundary. No cross-cluster admin shortcut.
+
+### 20.2 Version and release policy
+
+The PDF's example uses Kubernetes 1.34. That is not a safe hard-coded production version for a new deployment on 18 December 2026: AWS currently lists 1.34 in extended support, with standard support ending 2 December 2026. Select a currently supported standard-support version after checking the live EKS version calendar, add-on compatibility and Karpenter support. At this documentation pass, AWS lists 1.35, 1.36 and 1.37 in standard support; use 1.36 as a conservative initial candidate only if all required add-ons and controllers certify it. Re-check this decision at implementation time.
+
+Rules:
+- One Kubernetes minor version per fleet release train, with staging/perf soak before production.
+- Pin exact EKS module, AWS provider, Kubernetes add-on, Karpenter chart, Karpenter CRDs and controller image versions.
+- Do not use most_recent=true for production add-ons; resolve versions from the EKS add-on compatibility API and commit the exact version.
+- Never skip Kubernetes minor versions during normal upgrades.
+- Upgrade control plane, add-ons, Karpenter controller/CRDs and worker AMIs in a tested sequence; validate deprecated APIs and admission webhooks first.
+- Track standard-support and extended-support dates; do not silently pay extended-support pricing.
+- Keep a machine-readable compatibility matrix in the release PR: Kubernetes version, EKS platform version, VPC CNI, CoreDNS, kube-proxy, Pod Identity Agent, EBS CSI, Karpenter, AWS Load Balancer Controller and policy/observability agents.
+
+### 20.3 Cluster control plane — private API, encryption and access entries
+
+The Kubernetes API endpoint is private-only. Humans, GitHub Actions deployment roles and Argo CD reach it through the approved network path (VPN/Direct Connect/TGW or platform-hub connectivity). Do not enable a public endpoint as a convenience for a laptop or hosted CI runner.
+
+Private endpoint prerequisites:
+- VPC DNS support and hostnames enabled.
+- Private routing from approved operator and platform networks.
+- Cluster security group rules allow the Kubernetes API only from approved operator/platform security groups and node paths.
+- Private DNS resolution and endpoint connectivity tested from every authorized source.
+- Required AWS service endpoints exist for a no-Internet cluster (ECR API/DKR, S3, STS where used, EKS Auth for Pod Identity, EC2, SSM, CloudWatch Logs, KMS and additional controller dependencies).
+- Do not confuse the EKS Kubernetes API endpoint with an AWS PrivateLink interface endpoint.
+
+Use EKS API authentication only (authentication_mode = API), not the legacy aws-auth ConfigMap. Disable automatic creator-admin permissions; explicitly define every access entry in code. This is an intentional one-way design choice because an EKS cluster cannot switch back to a mode that removes the EKS API access-entry capability.
+
+Representative cluster module excerpt. It uses the community EKS module and pins a specific module release; provider and module versions must be upgraded only through a reviewed compatibility PR.
+
+~~~hcl
+module "eks" {
+  source  = "terraform-aws-modules/eks/aws"
+  version = "21.29.0"
+
+  name               = var.cluster_name
+  kubernetes_version = var.kubernetes_version
+
+  vpc_id     = var.vpc_id
+  subnet_ids = var.app_subnet_ids
+
+  endpoint_public_access  = false
+  endpoint_private_access = true
+
+  enabled_log_types = ["api", "audit", "authenticator"]
+
+  cluster_encryption_config = {
+    resources        = ["secrets"]
+    provider_key_arn = var.eks_secrets_kms_key_arn
+  }
+
+  authentication_mode                      = "API"
+  enable_cluster_creator_admin_permissions = false
+
+  access_entries = {
+    sre_platform = {
+      principal_arn = var.sre_platform_role_arn
+      policy_associations = {
+        cluster_admin = {
+          policy_arn = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+          access_scope = { type = "cluster" }
+        }
+      }
+    }
+
+    developers = {
+      principal_arn = var.developer_role_arn
+      policy_associations = {
+        view = {
+          policy_arn = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy"
+          access_scope = {
+            type       = "namespace"
+            namespaces = ["team-*"]
+          }
+        }
+      }
+    }
+  }
+
+  eks_managed_node_groups = {
+    system = {
+      name           = "system"
+      instance_types = ["m7g.large"]
+      ami_type       = "BOTTLEROCKET_ARM_64"
+      min_size       = 3
+      max_size       = 4
+      desired_size   = 3
+
+      labels = { "meridian.io/node-role" = "system" }
+      taints = {
+        critical = {
+          key    = "CriticalAddonsOnly"
+          value  = "true"
+          effect = "NO_SCHEDULE"
+        }
+      }
+    }
+  }
+
+  tags = {
+    Environment = var.environment
+    ManagedBy   = "terraform"
+    Platform    = "meridian"
+  }
+}
+~~~
+
+The module interface and provider schema must be checked against the exact lockfile before implementation. Validate the module's encryption input name, add-on input types and access-entry policy schema; do not copy a module example into a different major release.
+
+**Access design**
+
+| Principal | Access | Scope |
+|---|---|---|
+| SRE production role | Cluster admin for approved operational group | JIT, time-bound, audited |
+| Developer role | View | Team namespaces only |
+| CI plan role | AWS read/describe only | No Kubernetes write |
+| CI deploy role | Deploy approved GitOps change | Environment/namespace-scoped |
+| Argo CD hub role | Assume spoke argocd-deployer role | Only target cluster and project |
+| Karpenter controller | EC2 capacity discovery/launch and interruption reads | Dedicated controller role |
+| Break-glass role | Emergency cluster administration | Separate approval, alert and session recording |
+
+The example's SRE cluster-admin association is a platform role, not a standing human permission set. Human access should be just-in-time and least-privilege. Developer access is view-only and namespace-scoped; do not grant developers cluster-admin. Use custom Kubernetes RBAC groups when AWS-managed access policies are too broad.
+
+### 20.4 EKS add-ons and VPC CNI
+
+Install core managed add-ons before compute. Pin exact add-on versions in the environment's compatibility manifest.
+
+| Add-on | Responsibility | Important configuration |
+|---|---|---|
+| VPC CNI | Pod IP allocation, ENI management and network policy | Prefix delegation; network policy enabled; dedicated CNI IAM role |
+| CoreDNS | Cluster DNS | At least two replicas; topology spread; capacity sized with cluster |
+| kube-proxy | Kubernetes Service dataplane | Compatible with control-plane version |
+| EKS Pod Identity Agent | Delivers workload IAM credentials | Installed before workloads requiring Pod Identity |
+| EBS CSI | Persistent block volumes | Dedicated controller Pod Identity role; encrypted StorageClasses |
+| Metrics Server | Resource metrics for HPA | Availability and API aggregation health |
+
+Representative add-on map; exact versions are injected from the approved compatibility manifest:
+
+~~~hcl
+addons = {
+  vpc-cni = {
+    addon_version            = var.addon_versions.vpc_cni
+    before_compute           = true
+    most_recent              = false
+    service_account_role_arn = var.vpc_cni_role_arn
+    configuration_values = jsonencode({
+      enableNetworkPolicy = "true"
+      env = {
+        ENABLE_PREFIX_DELEGATION = "true"
+        WARM_PREFIX_TARGET       = "1"
+      }
+    })
+  }
+
+  coredns = {
+    addon_version  = var.addon_versions.coredns
+    before_compute = true
+    most_recent    = false
+  }
+
+  kube-proxy = {
+    addon_version  = var.addon_versions.kube_proxy
+    before_compute = true
+    most_recent    = false
+  }
+
+  eks-pod-identity-agent = {
+    addon_version  = var.addon_versions.pod_identity_agent
+    before_compute = true
+    most_recent    = false
+  }
+
+  aws-ebs-csi-driver = {
+    addon_version            = var.addon_versions.ebs_csi
+    most_recent              = false
+    service_account_role_arn = var.ebs_csi_role_arn
+  }
+
+  metrics-server = {
+    addon_version = var.addon_versions.metrics_server
+    most_recent   = false
+  }
+}
+~~~
+
+Do not attach VPC CNI permissions to the general node role. The CNI has its own IAM role. Prefix delegation increases pod IP capacity on supported Nitro instances, but subnet capacity is still finite: monitor free IPs, warm-prefix allocation, per-instance ENI limits and AZ imbalance. Validate the /19 app subnet plan from Section 19 against real pod requests and rollout surge; the CIDR alone does not guarantee sufficient pod density.
+
+### 20.5 Workload identity — EKS Pod Identity
+
+Use one IAM role per service account/workload, not one broad role per namespace or cluster. EKS Pod Identity is the default for supported workloads. It maps a cluster/namespace/service-account tuple to an IAM role through an EKS API association; the service account does not need an IAM role annotation.
+
+Trust policy pattern:
+
+~~~hcl
+data "aws_iam_policy_document" "orders_pod_trust" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole", "sts:TagSession"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["pods.eks.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "orders" {
+  name               = "orders-\${var.environment}-\${var.aws_region}"
+  assume_role_policy = data.aws_iam_policy_document.orders_pod_trust.json
+}
+
+resource "aws_iam_role_policy" "orders_data_access" {
+  name   = "orders-specific-data-access"
+  role   = aws_iam_role.orders.id
+  policy = data.aws_iam_policy_document.orders_data_access.json
+}
+
+resource "aws_eks_pod_identity_association" "orders" {
+  cluster_name    = var.cluster_name
+  namespace       = "orders"
+  service_account = "orders"
+  role_arn        = aws_iam_role.orders.arn
+}
+~~~
+
+Kubernetes service account:
+
+~~~yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: orders
+  namespace: orders
+automountServiceAccountToken: true
+~~~
+
+Pod template:
+
+~~~yaml
+spec:
+  serviceAccountName: orders
+  containers:
+    - name: orders
+      image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/orders@sha256:REPLACE_WITH_DIGEST
+~~~
+
+The role policy grants only exact resource actions needed by that service. Do not put AWS credentials in Secrets, ConfigMaps, environment variables or images. Restrict node IMDS access so pods cannot fall back to the node instance profile. Ensure SDK versions support the Pod Identity credential provider. In isolated private clusters, provide the EKS Auth VPC endpoint (com.amazonaws.<region>.eks-auth) and other required AWS endpoints.
+
+For cross-account access, the workload role may assume a narrowly scoped target role in the data or shared-services account. The target role trust policy names the source role, and the source role has sts:AssumeRole for that exact target. Avoid wildcard account or role trust.
+
+### 20.6 Karpenter architecture and bootstrap
+
+Karpenter is responsible for elastic workload capacity. It runs on the small managed system node group because it cannot provision the nodes on which it must itself start. The system group is on-demand and must survive Karpenter replacement, Spot interruption and NodePool scale-to-zero.
+
+**Capacity pools from the blueprint**
+
+| NodePool | Workloads | Capacity | Instance policy |
+|---|---|---|---|
+| critical | Tier 0 checkout, order, inventory, auth | On-demand only | Graviton m/c families; dedicated labels/taints |
+| general | Tier 1–3 stateless services | Spot first, on-demand fallback | m/c/r families; ARM and x86 fallback |
+| batch | Reports, cron, ML feature jobs | Spot only | Broad family/size flexibility; workload-specific tolerations |
+
+The critical pool is not a generic escape hatch. Tier 0 pods explicitly tolerate its taint and select its label. General workloads must not tolerate the critical taint.
+
+**Karpenter controller prerequisites**
+- Dedicated controller IAM role with documented Karpenter permissions, trust scoped to the controller's Pod Identity association.
+- Controller runs only on the managed system node group.
+- SQS interruption queue plus EventBridge rules for Spot interruption, scheduled changes and instance state events.
+- Controller configured with the exact queue name.
+- EC2NodeClass subnet and security-group selectors match only the intended cluster VPC.
+- Node IAM role is separate from controller IAM role; nodes receive only node/bootstrap/ECR pull permissions.
+- AMI, chart, CRDs and controller versions are pinned and upgraded together.
+- Capacity limits cap runaway provisioning; EC2 quotas and subnet free IPs are checked before a flash-sale event.
+- Karpenter controller has topology spread and sufficient replicas for the cluster's availability target; all replicas remain on stable system capacity.
+
+**EC2NodeClass — production template**
+
+This is a rendered manifest contract. The release pipeline supplies the approved Bottlerocket AMI ID/version and role name; REPLACE values are not valid production values.
+
+~~~yaml
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: bottlerocket
+spec:
+  amiSelectorTerms:
+    - id: REPLACE_WITH_APPROVED_BOTTLEROCKET_AMI_ID
+  role: KarpenterNodeRole-prod-apps-use1
+  subnetSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: prod-use1
+  securityGroupSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: prod-use1
+  blockDeviceMappings:
+    - deviceName: /dev/xvdb
+      ebs:
+        volumeSize: 60Gi
+        volumeType: gp3
+        encrypted: true
+        deleteOnTermination: true
+  metadataOptions:
+    httpTokens: required
+    httpPutResponseHopLimit: 1
+~~~
+
+Use an approved AMI ID or exact version, not latest, in production. Stage the new AMI in non-production, run node conformance and workload soak tests, then promote the same AMI ID through production. Confirm Bottlerocket device mapping against the selected AMI before rollout. IMDSv2 is mandatory; hop limit 1 reduces pod access to node credentials but must be validated with the CNI and host-networked agents.
+
+**NodePool — critical on-demand**
+
+~~~yaml
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: critical
+spec:
+  template:
+    metadata:
+      labels:
+        workload-tier: critical
+    spec:
+      taints:
+        - key: workload-tier
+          value: critical
+          effect: NoSchedule
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: bottlerocket
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["arm64"]
+        - key: kubernetes.io/os
+          operator: In
+          values: ["linux"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+        - key: karpenter.k8s.aws/instance-category
+          operator: In
+          values: ["m", "c"]
+        - key: karpenter.k8s.aws/instance-generation
+          operator: Gt
+          values: ["6"]
+      expireAfter: 336h
+      terminationGracePeriod: 30m
+  limits:
+    cpu: "320"
+    memory: 1280Gi
+  disruption:
+    consolidationPolicy: WhenEmpty
+    budgets:
+      - nodes: "1"
+~~~
+
+**NodePool — general Spot-first with on-demand fallback**
+
+~~~yaml
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: general
+spec:
+  template:
+    metadata:
+      labels:
+        workload-tier: general
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: bottlerocket
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["arm64", "amd64"]
+        - key: kubernetes.io/os
+          operator: In
+          values: ["linux"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot", "on-demand"]
+        - key: karpenter.k8s.aws/instance-category
+          operator: In
+          values: ["m", "c", "r"]
+        - key: karpenter.k8s.aws/instance-generation
+          operator: Gt
+          values: ["6"]
+        - key: karpenter.k8s.aws/instance-cpu
+          operator: In
+          values: ["4", "8", "16"]
+      expireAfter: 336h
+      terminationGracePeriod: 30m
+  limits:
+    cpu: "1400"
+    memory: 5600Gi
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 5m
+    budgets:
+      - nodes: "10%"
+      - nodes: "0"
+        schedule: "0 22 * * *"
+        duration: 5h
+~~~
+
+**NodePool — batch Spot-only**
+
+~~~yaml
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: batch
+spec:
+  template:
+    metadata:
+      labels:
+        workload-tier: batch
+    spec:
+      taints:
+        - key: workload-tier
+          value: batch
+          effect: NoSchedule
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: bottlerocket
+      requirements:
+        - key: kubernetes.io/os
+          operator: In
+          values: ["linux"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot"]
+        - key: karpenter.k8s.aws/instance-category
+          operator: In
+          values: ["c", "m", "r"]
+        - key: karpenter.k8s.aws/instance-generation
+          operator: Gt
+          values: ["6"]
+      expireAfter: 336h
+      terminationGracePeriod: 30m
+  limits:
+    cpu: "256"
+    memory: 1024Gi
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 10m
+    budgets:
+      - nodes: "10%"
+~~~
+
+NodePool limits above are starting guardrails, not proof of capacity. Recalculate for each cluster, especially payments and DR. Karpenter capacity limits are per NodePool and must be reconciled against EC2 service quotas, subnet IP capacity, account budgets and event peak. Avoid one unrestricted pool that can consume every instance family or all available quota.
+
+**Spot safety contract**
+- Critical checkout/payment authorization paths never depend on Spot.
+- General Spot workloads have at least three replicas spread across AZs where the SLO requires it, readiness/liveness probes, graceful termination and a PDB.
+- Batch jobs checkpoint progress, are idempotent and can restart; queue visibility timeout exceeds expected graceful shutdown.
+- SQS/EventBridge interruption handling is installed and tested before enabling Spot.
+- PDBs protect voluntary drains but do not make an application resilient to every involuntary failure. Application retry and multi-AZ replicas remain necessary.
+- Test interruption and consolidation in staging/perf with real workload behavior.
+
+### 20.7 Capacity headroom and scheduling
+
+The blueprint proposes low-priority pause pods reserving roughly 10% spare capacity because node provisioning takes longer than an abrupt flash-sale ramp. Treat this as a measurable capacity strategy, not a default deployment.
+
+Before enabling:
+- Derive CPU/memory requests from load tests, not limits or developer estimates.
+- Compute spare capacity by AZ and instance family.
+- Ensure headroom pods are lower priority than all production workloads and can be preempted immediately.
+- Keep enough subnet IPs and EC2 quota for current nodes and replacement surge.
+- Verify the scheduler can place real pods on intended instance types.
+- Alert if headroom falls below target or remains unscheduled.
+- Model the extra cost and avoid running it in dev/staging by default.
+
+The PDF's illustrative 14 pods x 4 vCPU = 56 vCPU is a large reserve. Do not copy this number into production without validating the event ramp, per-AZ failure scenario and cost model.
+
+### 20.8 Platform add-ons — bootstrap and GitOps ownership
+
+Terraform creates the cluster and minimal bootstrap set; Argo CD takes ownership of platform add-ons and applications after the cluster is reachable. There must be one owner per Kubernetes object.
+
+| Add-on | Responsibility | Ownership / guardrail |
+|---|---|---|
+| Karpenter | Node provisioning | Helm/Argo after system nodes and IAM bootstrap exist |
+| AWS Load Balancer Controller | ALB/NLB from Kubernetes resources | Dedicated Pod Identity; scoped subnet and SG discovery |
+| External Secrets Operator | Secrets Manager to Kubernetes | Dedicated Pod Identity; namespace/secret allowlist |
+| ExternalDNS | Route 53 records | Dedicated role; environment-specific hosted-zone IDs |
+| cert-manager | Internal certificate lifecycle | Internal issuers only; public edge certs via ACM |
+| Kyverno | Admission policies | Platform-owned; audit mode before enforce |
+| KEDA | Queue/cron-driven scaling | Dedicated metrics/queue permissions; scale bounds |
+| Argo Rollouts | Canary/blue-green | Application-owned rollout specs; ingress integration tested |
+| OTel Collector / Prometheus agent / Fluent Bit | Telemetry export | Resource limits, sampling and cardinality budgets |
+| NodeLocal DNSCache | DNS latency and load | DaemonSet; verify VPC DNS and CoreDNS path |
+
+Install CRDs before controllers; controllers before custom resources; policy audit before enforcement; platform controllers before application workloads. Use Argo sync waves and health checks, but do not let Argo prune persistent data or cluster-critical resources. Keep allowEmpty=false and explicitly protect CRDs, namespaces and resources with external lifecycles.
+
+### 20.9 Namespace and workload isolation
+
+- Namespaces align to team/service ownership, not arbitrary technical tiers.
+- Apply Pod Security Standards restricted baseline by default; document narrow exceptions.
+- Enforce non-root, read-only root filesystem where compatible, seccomp RuntimeDefault, dropped Linux capabilities and no privileged containers.
+- Require CPU/memory requests and limits; set LimitRanges and ResourceQuotas per namespace.
+- Default-deny NetworkPolicies; explicitly allow ingress/egress required by service dependencies, DNS and telemetry.
+- Require topology spread constraints for Tier 0/1 replicas across three AZs.
+- Set PDBs for disruption-sensitive services; ensure minAvailable does not block cluster maintenance indefinitely.
+- Use HPA for CPU/memory or custom metrics; use KEDA for queue lag/event triggers. Set min/max replicas and scale-to-zero only for workloads that tolerate cold start.
+- Use immutable image digests, signed-image verification and approved ECR repositories.
+- Mount secrets from Secrets Manager via External Secrets; do not commit plaintext values.
+- Set automountServiceAccountToken=false for pods that do not need Kubernetes API access.
+- Use separate service accounts and Pod Identity roles per workload.
+
+### 20.10 Cluster upgrades and lifecycle
+
+1. Update the version compatibility matrix and inspect deprecated APIs, admission webhooks, CRDs and controller release notes.
+2. Upgrade dev; run API compatibility, deployment and policy tests.
+3. Upgrade staging; run end-to-end release and rollback tests.
+4. Upgrade perf; execute representative peak load, soak, autoscaling, PDB and interruption tests.
+5. Upgrade platform-hub in a controlled window; preserve Argo access and recovery path.
+6. Upgrade prod-apps DR and prod-payments DR first, validate warm-standby readiness, then primary production clusters in controlled waves.
+7. Update managed add-ons and Karpenter in the order required by the compatibility matrix.
+8. Roll Karpenter nodes with pinned AMI and disruption budgets; ensure replacement capacity exists before voluntary termination.
+9. Validate data-plane connectivity, IAM, DNS, ingress, metrics, traces and GitOps health.
+10. Record evidence and hold a rollback decision point before the next cluster.
+
+Do not upgrade both production Regions simultaneously. A Kubernetes control-plane rollback is not the normal recovery plan; AWS supports a limited rollback window for certain upgrades, but incompatible API/data changes and add-on state may not be reversible. Prefer tested forward fixes and a documented recovery/failover plan.
+
+### 20.11 Operations and troubleshooting
+
+| Symptom | First checks | Common failure domain |
+|---|---|---|
+| Pod Pending | Events, requests, affinity, taints, PDB, NodePool limits | Scheduler / capacity |
+| Karpenter does not launch | Controller logs, NodePool readiness, EC2NodeClass conditions, IAM, SQS, EC2 quota | Bootstrap / IAM / quota |
+| Node launches but NotReady | kubelet bootstrap, private EKS endpoint, DNS, security groups, CNI | Network / node role |
+| Pod stuck ContainerCreating | VPC CNI logs, subnet free IPs, prefix allocation, ECR pull | CNI / subnet / registry |
+| Pod AccessDenied | Pod Identity association, service account, trust, role policy, EKS Auth endpoint, SDK | Workload identity |
+| DNS intermittent | NodeLocal DNSCache, CoreDNS, Resolver, DNS Firewall, conntrack | DNS |
+| ALB target unhealthy | Controller events, target type, pod readiness, health path, SG and NetworkPolicy | Ingress / network |
+| EBS volume won't mount | CSI controller identity, AZ, KMS grant, PVC events | Storage |
+| Rollout stalls | Argo Rollouts analysis, metrics, PDB, readiness, target health | Delivery / application |
+| Spot disruption causes outage | Replica count, topology spread, PDB, termination handling, queue | Resilience / scheduling |
+
+Diagnostic commands (read-only):
+
+~~~bash
+kubectl get nodes -o wide
+kubectl get pods -A -o wide
+kubectl get events -A --sort-by=.lastTimestamp
+kubectl get nodepools,ec2nodeclasses
+kubectl describe nodepool general
+kubectl describe pod -n <namespace> <pod>
+kubectl logs -n karpenter deployment/karpenter --since=30m
+aws eks describe-cluster --name <cluster> --region <region>
+aws eks list-addons --cluster-name <cluster> --region <region>
+~~~
+
+Never paste secret values, projected tokens, kubeconfig credentials or unredacted application environment output into tickets.
+
+### 20.12 No-deploy validation and acceptance criteria
+
+Static checks run in CI without AWS credentials:
+- Terraform fmt, validate and provider/module lockfile verification.
+- Terraform plan is not run against live state in this documentation-only increment.
+- Parse the cluster inventory and assert exactly eight clusters with expected account/Region mapping.
+- Assert prod-apps and payments are separate accounts and clusters in both Regions.
+- Assert public EKS API endpoint access is disabled for every cluster.
+- Assert API authentication mode is API and creator-admin permissions are disabled.
+- Assert encryption configuration references the environment's dedicated EKS KMS key.
+- Assert every cluster has explicit access entries and no wildcard/standing developer admin.
+- Assert every cluster has pinned compatible add-on versions; no production most_recent=true.
+- Assert VPC CNI has dedicated IAM role, prefix delegation and network policy enabled.
+- Assert Pod Identity agent is installed before workloads; every service account role is least-privilege.
+- Assert every NodePool has CPU/memory limits and disruption budgets.
+- Assert critical pool is on-demand only; batch pool Spot-only; general supports approved fallback.
+- Assert NodeClass selects only the cluster's subnets and security groups and requires IMDSv2.
+- Assert interruption SQS/EventBridge exists before Spot is enabled.
+- Assert production AMI is pinned, not latest.
+- Assert every namespace has quota, default-deny network policy and required Pod Security settings.
+- Assert Tier 0 services have topology spread, readiness/liveness probes and PDBs.
+- Assert cluster upgrade order and rollback evidence are attached to release PR.
+
+**Live acceptance tests required before any future production approval**
+- Operator and Argo CD connectivity to the private API succeeds only from approved networks.
+- Unapproved internet source cannot reach the Kubernetes API endpoint.
+- Developer role cannot list secrets, mutate workloads or access other team namespaces.
+- SRE JIT role receives only approved time-bound admin and is audited.
+- Pod Identity returns the expected role; unrelated service account cannot assume it.
+- Pod cannot retrieve the node instance profile credentials.
+- Karpenter provisions critical on-demand, general Spot/on-demand and batch Spot capacity as intended.
+- Simulated Spot interruption drains safely; critical services remain available.
+- Node replacement works with a pinned AMI; disruption budget prevents excessive simultaneous replacement.
+- VPC CNI prefix allocation survives event-scale pod churn without subnet exhaustion.
+- NetworkPolicy blocks unapproved east-west traffic.
+- Admission policy rejects privileged/unsigned/unapproved images.
+- EBS CSI provisions and attaches encrypted volumes in supported AZs.
+- Argo Rollouts canary abort and rollback behave correctly with ALB health checks.
+- Cluster upgrade passes conformance, application, load, observability and DR checks.
+
+### 20.13 Increment 3 completion gate
+
+- Eight-cluster inventory and account/Region mapping approved.
+- Supported Kubernetes minor and exact compatibility matrix committed.
+- Terraform module/provider versions pinned and schema-validated.
+- Private endpoint routing and access-entry authorization tested.
+- KMS encryption and audit logging enabled.
+- Managed system node groups stable and Karpenter runs only on them.
+- Pod Identity proven for each platform controller and workload role.
+- Critical/general/batch NodePools meet capacity, cost and disruption requirements.
+- CNI prefix delegation, subnet headroom and network policy pass scale tests.
+- Add-on ownership transfers cleanly from Terraform bootstrap to Argo CD.
+- Upgrade, interruption, rollback and DR rehearsals have evidence.
+- No-deploy checks pass; no AWS apply or cluster deployment is performed as part of this increment.
+
+**Status:** EKS architecture, Terraform/Kubernetes implementation patterns, operating model and acceptance gates documented. No EKS clusters, node groups, IAM roles, add-ons, Pod Identity associations, Karpenter resources or Kubernetes workloads have been created or changed.
+
+### 20.14 Primary references
+
+- [AWS EKS cluster endpoint access](https://docs.aws.amazon.com/eks/latest/userguide/cluster-endpoint.html)
+- [AWS EKS Kubernetes version lifecycle](https://docs.aws.amazon.com/eks/latest/userguide/kubernetes-versions.html)
+- [AWS EKS access entries](https://docs.aws.amazon.com/eks/latest/userguide/access-entries.html)
+- [AWS EKS Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-identities.html)
+- [AWS EKS private-cluster requirements](https://docs.aws.amazon.com/eks/latest/userguide/private-clusters.html)
+- [AWS EKS VPC CNI best practices](https://docs.aws.amazon.com/eks/latest/best-practices/vpc-cni.html)
+- [Terraform EKS module 21.29.0](https://registry.terraform.io/modules/terraform-aws-modules/eks/aws/21.29.0)
+- [Terraform Pod Identity association](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/eks_pod_identity_association)
+- [Karpenter NodePools](https://karpenter.sh/docs/concepts/nodepools/)
+- [Karpenter disruption and interruption handling](https://karpenter.sh/docs/concepts/disruption/)
