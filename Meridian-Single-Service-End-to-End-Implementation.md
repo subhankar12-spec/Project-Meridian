@@ -477,25 +477,25 @@ jobs:
       contents: write
       id-token: write
     env:
-      AWS_REGION: ${ vars.AWS_REGION }
-      AWS_ROLE_ARN: ${ vars.AWS_ROLE_ARN }
-      ECR_REPOSITORY: ${ vars.ECR_REPOSITORY }
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
       AWS_ACCOUNT_ID: "ACCOUNT_ID"
     steps:
       - uses: actions/checkout@v4
         with:
-          token: ${ secrets.GITHUB_TOKEN }
+          token: ${{ secrets.GITHUB_TOKEN }}
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${ env.AWS_ROLE_ARN }
-          aws-region: ${ env.AWS_REGION }
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
       - uses: aws-actions/amazon-ecr-login@v2
         id: login-ecr
       - name: Build, push and resolve digest
         id: build
         env:
-          REGISTRY: ${ steps.login-ecr.outputs.registry }
-          IMAGE_TAG: ${ github.sha }
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}-${{ github.run_attempt }}
         run: |
           IMAGE="$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
           docker build --pull -t "$IMAGE" .
@@ -508,7 +508,7 @@ jobs:
           echo "image=$REGISTRY/$ECR_REPOSITORY@$DIGEST" >> "$GITHUB_OUTPUT"
       - name: Update GitOps digest
         env:
-          IMAGE: ${ steps.build.outputs.image }
+          IMAGE: ${{ steps.build.outputs.image }}
         run: |
           sed -i "s|^[[:space:]]*image:.*$|          image: $IMAGE|" k8s/deployment.yaml
           grep -q "$IMAGE" k8s/deployment.yaml
