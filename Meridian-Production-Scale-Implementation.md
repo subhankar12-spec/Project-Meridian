@@ -1078,3 +1078,463 @@ Increment 1 is complete only when all evidence exists:
 - [AWS Control Tower — AFT account customizations](https://docs.aws.amazon.com/controltower/latest/userguide/aft-account-customization-options.html)
 - [AWS Control Tower — landing-zone setup and managed-resource warning](https://docs.aws.amazon.com/prescriptive-guidance/latest/designing-control-tower-landing-zone/setup.html)
 - [AWS Control Tower — Region behavior](https://docs.aws.amazon.com/controltower/latest/userguide/region-how.html)
+
+
+---
+
+## 19. Network foundation — IPAM, VPCs, Transit Gateway and inspection
+
+**Scope:** production network implementation contract at the blueprint's scale. Code is representative and must be pinned/schema-validated before any future deployment. No resources are deployed by this increment.
+
+### 19.1 Ownership
+
+| Component | Owner | Responsibility |
+|---|---|---|
+| VPC IPAM | network-hub | Organization-wide CIDR allocation and overlap detection |
+| Regional Transit Gateway | network-hub | Private connectivity and route segmentation |
+| AWS RAM | network-hub | Share approved TGWs and IPAM pools |
+| Inspection VPC / Network Firewall | network-hub | Central payment egress inspection |
+| Resolver / DNS Firewall | network-hub | DNS forwarding and domain filtering |
+| Workload VPC/subnets | workload account | Local routing, endpoints and approved NAT/TGW paths |
+| Flow Logs destination | log-archive | Central retention, encryption and access logging |
+
+No public IPs on EKS nodes, pods, databases, caches or internal services. Internet-facing entry remains in the approved edge architecture.
+
+### 19.2 IPAM address plan
+
+The blueprint reserves 172.16.0.0/12 for corporate offices and VPN clients. Never overlap this range with AWS, partner, acquisition or future Region networks.
+
+| Network | CIDR | Region / purpose |
+|---|---:|---|
+| Corporate / VPN | 172.16.0.0/12 | Reserved |
+| network-hub | 10.0.0.0/16 | us-east-1 |
+| shared-services | 10.1.0.0/16 | us-east-1 |
+| dev | 10.10.0.0/16 | us-east-1 |
+| staging | 10.11.0.0/16 | us-east-1 |
+| perf | 10.12.0.0/16 | us-east-1 |
+| prod-apps primary | 10.20.0.0/16 | us-east-1 |
+| prod-apps DR | 10.21.0.0/16 | us-west-2 |
+| prod-payments primary | 10.30.0.0/16 | us-east-1 |
+| prod-payments DR | 10.31.0.0/16 | us-west-2 |
+| data-lake | 10.40.0.0/16 | us-east-1 |
+| Future growth | 10.48.0.0/12 | Reserved |
+
+This is the human-readable allocation manifest. Each VPC requests a /16 from its regional IPAM pool; subnet CIDRs are derived from the CIDR actually assigned by IPAM. Exact CIDRs needed for migration must first be reserved in IPAM.
+
+IPAM hierarchy:
+- Organization-wide private scope and top-level pool.
+- Regional pools for us-east-1 and us-west-2.
+- Child pools or allocation tags for prod, non-prod, payments and shared infrastructure.
+- Pool locale matches the VPC Region.
+- Allocation netmask limits and account permissions prevent unauthorized use of production/payment pools.
+- Organization integration and delegated administration are owned by network-hub.
+- Discovery detects unmanaged VPCs and overlap with on-premises ranges.
+- Future growth blocks remain unavailable for normal allocations.
+
+### 19.3 Three-AZ subnet layout
+
+Blueprint production prod-apps example:
+
+| Tier | Per-AZ prefix | Three-AZ ranges | Intended use |
+|---|---:|---|---|
+| Public edge | /24 | 10.20.0.0/24, 10.20.1.0/24, 10.20.2.0/24 | NAT Gateways / approved public edge |
+| Intra | /24 | 10.20.3.0/24, 10.20.4.0/24, 10.20.5.0/24 | Internal ALBs and interface endpoints |
+| Data | /22 | 10.20.8.0/22, 10.20.12.0/22, 10.20.16.0/22 | Aurora, ElastiCache, OpenSearch, MSK |
+| Transit | /28 | 10.20.20.0/28, 10.20.20.16/28, 10.20.20.32/28 | TGW/inspection attachment subnets where required |
+| App | /19 | 10.20.32.0/19, 10.20.64.0/19, 10.20.96.0/19 | EKS nodes and pod IPs |
+
+The app tier provides 24,576 addresses across three AZs, matching the blueprint's envelope for roughly 170 nodes and up to 1,600 pods at event peak. AWS reserves addresses in each subnet; validate usable IPs, prefix delegation, warm IP targets, node surge and rollout overlap.
+
+Rules:
+- Public subnets are not general-purpose workload subnets.
+- Use one NAT Gateway per AZ for distributed NAT egress; private subnets use same-AZ NAT.
+- Intra subnets have no direct IGW default route.
+- Data subnets have no IGW route; database SGs allow only named app sources and ports.
+- Transit subnets are reserved for attachment/inspection routing, not workload ENIs.
+- Add S3/DynamoDB gateway endpoints and interface endpoints for AWS APIs actually used (ECR, STS, Secrets Manager, CloudWatch Logs, KMS, SSM, etc.). Restrict endpoint policies.
+- Enable VPC DNS support/hostnames and Flow Logs in every VPC, including DR.
+- Use AZ IDs in cross-account manifests where possible because AZ letters can map differently between accounts.
+- Apply internal load balancer and Karpenter tags only where the corresponding cluster uses them.
+
+### 19.4 Terraform pattern — IPAM-backed VPC and derived subnets
+
+This direct-resource example shows the relationship between IPAM allocation and subnet CIDRs. It avoids hard-coded subnet CIDRs copied from the PDF.
+
+~~~hcl
+terraform {
+  required_version = ">= 1.6.1, < 2.0.0"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      # Replace with the centrally approved exact provider pin.
+      version = ">= 5.90, < 6.0"
+    }
+  }
+}
+
+variable "ipam_pool_id" { type = string }
+variable "vpc_name" { type = string }
+
+data "aws_availability_zones" "available" {
+  state = "available"
+}
+
+locals {
+  azs = slice(data.aws_availability_zones.available.names, 0, 3)
+  public_netnums = [0, 1, 2] # /16 -> /24
+  intra_netnums  = [3, 4, 5] # /16 -> /24
+  data_netnums   = [2, 3, 4] # /16 -> /22
+  app_netnums    = [1, 2, 3] # /16 -> /19
+}
+
+resource "aws_vpc" "this" {
+  ipv4_ipam_pool_id   = var.ipam_pool_id
+  ipv4_netmask_length = 16
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+  tags = { Name = var.vpc_name }
+}
+
+resource "aws_subnet" "public" {
+  count = 3
+  vpc_id = aws_vpc.this.id
+  availability_zone = local.azs[count.index]
+  cidr_block = cidrsubnet(aws_vpc.this.cidr_block, 8, local.public_netnums[count.index])
+  map_public_ip_on_launch = false
+  tags = { Name = format("%s-public-%s", var.vpc_name, local.azs[count.index]), Tier = "public-edge" }
+}
+
+resource "aws_subnet" "intra" {
+  count = 3
+  vpc_id = aws_vpc.this.id
+  availability_zone = local.azs[count.index]
+  cidr_block = cidrsubnet(aws_vpc.this.cidr_block, 8, local.intra_netnums[count.index])
+  tags = { Name = format("%s-intra-%s", var.vpc_name, local.azs[count.index]), Tier = "intra" }
+}
+
+resource "aws_subnet" "data" {
+  count = 3
+  vpc_id = aws_vpc.this.id
+  availability_zone = local.azs[count.index]
+  cidr_block = cidrsubnet(aws_vpc.this.cidr_block, 6, local.data_netnums[count.index])
+  tags = { Name = format("%s-data-%s", var.vpc_name, local.azs[count.index]), Tier = "data" }
+}
+
+resource "aws_subnet" "app" {
+  count = 3
+  vpc_id = aws_vpc.this.id
+  availability_zone = local.azs[count.index]
+  cidr_block = cidrsubnet(aws_vpc.this.cidr_block, 3, local.app_netnums[count.index])
+  tags = {
+    Name = format("%s-app-%s", var.vpc_name, local.azs[count.index])
+    Tier = "app"
+    "kubernetes.io/role/internal-elb" = "1"
+  }
+}
+
+output "allocated_vpc_cidr" { value = aws_vpc.this.cidr_block }
+output "subnet_cidrs" {
+  value = {
+    public = aws_subnet.public[*].cidr_block
+    intra  = aws_subnet.intra[*].cidr_block
+    data   = aws_subnet.data[*].cidr_block
+    app    = aws_subnet.app[*].cidr_block
+  }
+}
+~~~
+
+This is a subnet-allocation pattern, not a complete VPC module. IGW, NAT, route tables, endpoints, Flow Logs, TGW attachment and SGs are separate. Transit /28 subnets can use cidrsubnet(vpc_cidr, 12, 1280/1281/1282) only after those netnums are reserved in the approved manifest; for a 10.x.0.0/16 VPC they resolve to the .20.0/28, .20.16/28 and .20.32/28 ranges. The actual implementation must use an exact approved provider pin and validate all generated subnets for uniqueness, containment and overlap.
+
+### 19.5 Route-table responsibilities
+
+| Route table | Required routes | Must not contain |
+|---|---|---|
+| Public edge | VPC local; default to IGW | Direct exposure of workload subnets |
+| App | VPC local; endpoints; approved same-AZ NAT or TGW inspection | IGW default |
+| Data | VPC local; approved private service routes | IGW/general Internet default |
+| Intra | VPC local; endpoint/internal service routes | IGW default |
+| TGW attachment | VPC local; required TGW/inspection routes | Unreviewed catch-all routes |
+
+A route table forwards packets; it is not a firewall. SGs are the primary stateful workload control. NACLs are stateless and should be used only for documented subnet boundaries.
+
+### 19.6 Transit Gateway topology and segmentation
+
+Deploy one regional TGW in network-hub per Region. Share it with approved accounts using AWS RAM. Workload accounts create VPC attachments; network-hub controls acceptance, route-table association, propagation and static routes.
+
+**Important correction to the PDF:** one TGW attachment can be associated with only one TGW route table. It can propagate routes into multiple tables, but that is not the same as having two associations. The PDF's statement that one shared-services attachment is "attached to both" prod and non-prod tables needs an explicit design decision.
+
+**ADR-NET-001 — shared-services connectivity**
+
+Preferred: retain the shared-services AWS account but split connectivity into separate VPCs/attachments for platform-prod and platform-nonprod, with separate CIDRs and trust boundaries. This is stronger isolation for CI runners and Argo CD.
+
+Alternative: one shared-services VPC attachment associated with a dedicated shared route table, with its prefix selectively propagated into prod and non-prod tables. Its own route table must be carefully designed because it may reach both zones. SG/firewall policy must constrain initiation, and negative tests must prove isolation.
+
+Do not model one attachment as having two route-table associations.
+
+| TGW table | Associated attachments | Installed routes | Intended reachability |
+|---|---|---|---|
+| rt-prod | prod-apps, prod-payments, data-lake, platform-prod | Approved prod/data/platform-prod and corporate prefixes | Production only; no non-prod |
+| rt-nonprod | dev, staging, perf, platform-nonprod | Approved non-prod/platform-nonprod and corporate prefixes | Non-production only; no prod |
+| rt-inspection | Inspection VPC | Spoke return prefixes and static inspection/default routes | Controlled inspection/egress |
+| rt-network-services | network-hub | Only Resolver/inspection/operations prefixes | Network services, not unrestricted transit |
+
+Do not propagate every attachment into every table or add a broad 10.0.0.0/8 route. Payments-to-apps is denied by default and opened only for named services, ports and destinations. A route is not application authorization.
+
+### 19.7 Terraform pattern — TGW and RAM
+
+Representative ownership excerpt; attachment acceptance and complete route matrix are intentionally separate.
+
+~~~hcl
+resource "aws_ec2_transit_gateway" "regional" {
+  description                     = "Meridian regional network hub"
+  amazon_side_asn                 = 64520
+  auto_accept_shared_attachments = "disable"
+  default_route_table_association = "disable"
+  default_route_table_propagation = "disable"
+  dns_support                     = "enable"
+  vpn_ecmp_support                = "enable"
+  tags = { Name = format("meridian-%s", var.aws_region), Environment = "network" }
+}
+
+resource "aws_ec2_transit_gateway_route_table" "prod" {
+  transit_gateway_id = aws_ec2_transit_gateway.regional.id
+  tags = { Name = "rt-prod" }
+}
+
+resource "aws_ec2_transit_gateway_route_table" "nonprod" {
+  transit_gateway_id = aws_ec2_transit_gateway.regional.id
+  tags = { Name = "rt-nonprod" }
+}
+
+resource "aws_ec2_transit_gateway_route_table" "inspection" {
+  transit_gateway_id = aws_ec2_transit_gateway.regional.id
+  tags = { Name = "rt-inspection" }
+}
+
+resource "aws_ram_resource_share" "tgw" {
+  name                      = format("meridian-%s-tgw", var.aws_region)
+  allow_external_principals = false
+}
+
+resource "aws_ram_resource_association" "tgw" {
+  resource_arn       = aws_ec2_transit_gateway.regional.arn
+  resource_share_arn = aws_ram_resource_share.tgw.arn
+}
+
+resource "aws_ram_principal_association" "organization" {
+  principal          = data.aws_organizations_organization.current.arn
+  resource_share_arn = aws_ram_resource_share.tgw.arn
+}
+~~~
+
+RAM sharing must be limited to approved Organization/OUs/accounts, with Organizations integration enabled. Workload account state owns the VPC and attachment request. Network account state owns TGW route-table association, propagation and static routes. Never let two states manage the same association or route.
+
+Enable appliance mode on the dedicated inspection VPC attachment where required to keep both directions of a flow on the same AZ path. Do not enable it indiscriminately on every spoke.
+
+### 19.8 Centralized payment egress inspection
+
+The blueprint intentionally uses two egress models:
+- prod-apps and non-prod: same-AZ NAT Gateway per AZ plus private AWS service endpoints.
+- prod-payments: centralized AWS Network Firewall in network-hub with an explicit allowlist for processor, fraud vendor and required AWS services.
+
+Payment flow: payment subnet -> TGW -> inspection VPC -> Network Firewall endpoint in same AZ -> egress/NAT -> IGW. Return traffic must traverse the corresponding NAT, firewall endpoint and TGW path. Exact route tables depend on the chosen inspection topology. Preserve source identity until inspection, use AZ-local endpoints and keep both directions on the same firewall endpoint. Network Firewall does not support asymmetric routing; use TGW appliance mode for the inspection attachment and validate forward/return routes.
+
+Firewall policy:
+- Default deny payment egress.
+- Allow only approved destinations/domains and ports supported by the selected rule type.
+- Separate processor, fraud provider, AWS endpoint and operational rules.
+- No wildcard any/any rule.
+- TLS inspection is a separate decision involving certificate trust, privacy, compatibility and performance; domain allowlisting does not decrypt TLS.
+- Log flow/alert events centrally.
+- Each exception has owner, business reason, destination, protocol/port, expiry and test evidence.
+- Test DNS, SNI/domain behavior, IPv4/IPv6, retries, failover and vendor endpoint changes.
+- Prefer PrivateLink/private endpoints where supported.
+
+Standard workloads use same-AZ NAT plus endpoints. Endpoint policies and security groups must restrict access. DNS Firewall applies to VPC Resolver queries, not direct-IP traffic.
+
+### 19.9 Route 53 Resolver and DNS Firewall
+
+Network-hub owns shared Resolver rules and endpoint infrastructure. Every workload VPC associates only the rules and DNS Firewall groups it needs.
+
+- Inbound Resolver endpoints in at least two AZs for corporate clients resolving AWS private zones.
+- Outbound Resolver endpoints in at least two AZs for VPC clients resolving approved corporate namespaces.
+- Conditional forwarding for explicit namespaces; share rules through RAM and associate only with intended VPCs.
+- Associate private hosted zones only with VPCs that need them.
+- Prevent forwarding loops between corporate DNS and Resolver.
+- Endpoint SGs allow TCP/UDP 53 only from approved sources.
+- Associate DNS Firewall rule groups with every governed VPC.
+- Use explicit allow rules for required domains and threat-domain deny lists.
+- Define fail-open/fail-closed behavior per workload risk; payments need explicit decision and test.
+- Centralize Resolver query and DNS Firewall logs.
+- Test allowed/blocked domains, direct-IP egress and resolver failure.
+
+DNS Firewall filters DNS queries using VPC Resolver; it is not a complete egress firewall.
+
+### 19.10 VPC Flow Logs — central delivery
+
+Enable VPC Flow Logs for all interfaces in every VPC, including network-hub and DR. Use an approved format with account, interface, source/destination, ports, protocol, packets, bytes, timestamps, action, status and VPC/subnet/instance IDs where supported.
+
+- Destination: dedicated S3 bucket/prefix in log-archive, partitioned by account, Region and date.
+- SSE-KMS; key policy permits delivery and approved log readers only.
+- Bucket policy allows the Flow Logs delivery service to write only to the expected prefix, constrained by source account/ARN where supported.
+- Bucket-owner-enforced ownership, Block Public Access, versioning and approved lifecycle/retention.
+- Register the layout with the query/catalog layer (for example Athena).
+- Alert on missing delivery, rejected-record spikes, unexpected egress bytes and Flow Log configuration changes.
+- Flow Logs are best-effort telemetry, not packet capture; they do not replace firewall or application logs.
+
+~~~hcl
+resource "aws_flow_log" "vpc" {
+  vpc_id               = aws_vpc.this.id
+  traffic_type         = "ALL"
+  log_destination_type = "s3"
+  log_destination      = var.central_flow_logs_bucket_arn
+  max_aggregation_interval = 60
+
+  destination_options {
+    file_format                = "parquet"
+    hive_compatible_partitions = true
+    per_hour_partition         = true
+  }
+
+  tags = { Name = format("%s-flow-logs", var.vpc_name), ManagedBy = "terraform" }
+}
+~~~
+
+The central bucket, KMS key and bucket policy are separate resources in log-archive. Validate the provider/API destination options and ensure prefix/bucket/KMS policies match the delivery path.
+
+### 19.11 Cross-Region connectivity and DR
+
+Create a TGW in us-east-1 and another in us-west-2. Use TGW peering only for approved replication and DR-management flows; do not treat it as a transitive global router.
+
+- Peering routes are static; document both directions and every prefix.
+- Routes from VPC attachments in one Region do not automatically propagate through peering into the other Region.
+- Keep primary/DR CIDRs distinct: prod-apps 10.20.0.0/16 vs 10.21.0.0/16; payments 10.30.0.0/16 vs 10.31.0.0/16.
+- Permit only replication, health, deployment and DR-control flows.
+- Define route activation, DNS switching, write fencing and failback in the DR runbook.
+- Test Region failure without ad-hoc route creation or CIDR discovery.
+- Separate data-plane replication from management-plane access and log route changes.
+
+### 19.12 Network security boundaries
+
+| Layer | Responsibility | Example |
+|---|---|---|
+| Organization/account | Prevent unapproved network changes | Restrict TGW, RAM, IGW, EIP, peering and IPAM mutation |
+| VPC/subnet | Route segmentation | Dedicated route tables; no public IP on workloads |
+| Security group | Stateful workload allow rules | App-to-database from named app SGs |
+| NACL | Optional stateless guardrail | Documented coarse subnet boundary only |
+| TGW | Inter-VPC segmentation | Separate prod/nonprod/inspection tables |
+| Network Firewall | Central inspection | Payment egress allowlist |
+| DNS Firewall | Domain filtering | Block malicious domains |
+| Endpoint policy | AWS API boundary | Restrict S3/ECR/Secrets Manager |
+| Logging | Detection/audit | Flow, firewall and Resolver logs |
+
+Network-hub is a high-impact control plane. Restrict console access, require strong federation/MFA, separate deployment roles, protect Terraform state, alert on route/attachment/firewall changes and test break-glass access.
+
+### 19.13 Connectivity matrix
+
+| Source | Destination | Default | Enforcement |
+|---|---|---|---|
+| dev | staging/perf | Deny unless approved | TGW route + SG + negative test |
+| non-prod | prod-apps/payments | Deny | No propagated route |
+| prod-apps | prod-payments | Deny by default | Named service flows only |
+| prod-payments | Internet | Deny by default | Central firewall allowlist + NAT |
+| prod-apps/non-prod | Internet | Controlled | Same-AZ NAT, endpoints, DNS Firewall |
+| workload VPC | Resolver | DNS only | Endpoint SG + route + DNS Firewall |
+| corporate DNS | Resolver inbound | DNS only | VPN/DX route + endpoint SG |
+| workload VPC | log-archive S3 | Delivery only | Flow Logs service + bucket/KMS policy |
+| prod Region | DR Region | Deny by default | Explicit replication/DR routes |
+| platform | EKS API | Environment-scoped | Trust-zone VPCs and scoped identity |
+
+A TGW route does not authorize application traffic. A security-group rule does not create a route. Test both.
+
+### 19.14 No-deploy validation and acceptance tests
+
+CI must validate network intent without AWS credentials or apply:
+
+1. CIDR manifest has no overlap across VPCs, corporate/VPN ranges, DR and reserved blocks.
+2. Every VPC requests /16 from the correct regional IPAM pool.
+3. Every subnet is contained in its VPC and allocated in three AZs.
+4. App /19, data /22, public/intra /24 and transit /28 sizes match the approved plan.
+5. Public IP assignment is disabled for workload subnets.
+6. Data route tables have no IGW/general Internet route.
+7. Private defaults point only to approved same-AZ NAT or TGW inspection.
+8. rt-prod has no non-prod routes and rt-nonprod has no prod routes.
+9. TGW default association/propagation is disabled; every attachment has one explicit association.
+10. No unapproved peering, IGW, EIP, public subnet or route exists.
+11. Inspection forward/return paths are symmetric and appliance mode is enabled where required.
+12. Payment egress has no broad allow rule; exceptions have owner/expiry.
+13. Resolver/DNS Firewall covers governed VPCs and has no forwarding loops.
+14. Every VPC has Flow Logs to log-archive with scoped S3/KMS policy.
+15. DR static routes contain only approved prefixes.
+
+**Example static CIDR test (Python standard library)**
+
+~~~python
+from ipaddress import ip_network
+
+vpcs = {
+    "network-hub-use1": "10.0.0.0/16",
+    "shared-services-use1": "10.1.0.0/16",
+    "dev-use1": "10.10.0.0/16",
+    "staging-use1": "10.11.0.0/16",
+    "perf-use1": "10.12.0.0/16",
+    "prod-apps-use1": "10.20.0.0/16",
+    "prod-apps-usw2": "10.21.0.0/16",
+    "prod-payments-use1": "10.30.0.0/16",
+    "prod-payments-usw2": "10.31.0.0/16",
+    "data-lake-use1": "10.40.0.0/16",
+}
+
+reserved = [ip_network("172.16.0.0/12"), ip_network("10.48.0.0/12")]
+networks = {name: ip_network(cidr) for name, cidr in vpcs.items()}
+items = list(networks.items())
+
+for index, (name, network) in enumerate(items):
+    assert network.prefixlen == 16, f"{name} must be /16"
+    for other_name, other in items[index + 1:]:
+        assert not network.overlaps(other), f"{name} overlaps {other_name}"
+    for block in reserved:
+        assert not network.overlaps(block), f"{name} overlaps reserved {block}"
+
+print(f"Validated {len(networks)} VPC CIDRs and {len(reserved)} reserved ranges.")
+~~~
+
+This validates only the illustrative manifest. Production CI must load the same source-of-truth manifest as Terraform and include all squad sandboxes, Regions, on-premises ranges and reservations.
+
+**Negative tests:** dev cannot reach prod; non-prod cannot reach payment egress; prod-apps cannot reach payment data except named flows; payments cannot bypass firewall; workloads cannot bypass DNS Firewall with an unapproved resolver; workloads cannot write directly to central Flow Logs bucket; non-network accounts cannot mutate TGW/RAM/IPAM; DR peering cannot reach unapproved prod subnets.
+
+**Positive tests:** approved app-to-database ports work; approved apps-to-payments flow works and is logged; payment egress to approved vendors traverses inspection; Resolver forwarding works only for approved namespaces; AWS endpoints work without unnecessary NAT; Flow Logs are queryable; approved DR flows work in both Regions.
+
+### 19.15 Runbooks and evidence
+
+Rehearse IPAM exhaustion/overlap, TGW attachment and route failures, route blackholes, asymmetric firewall routing, firewall exception/rollback, Resolver health/forwarding loops, DNS false positives, Flow Logs delivery/S3/KMS failures, and TGW peering/DR failback.
+
+Retain plan, route diff, attachment IDs, policy diff, approvers, validation output and commit SHA. Alert on VPC CIDR, subnet route, TGW association/propagation/static route, RAM share, firewall, Resolver, DNS Firewall and Flow Logs changes.
+
+### 19.16 Increment 2 completion gate
+
+- IPAM hierarchy, delegated administration, regional pools and allocation permissions approved.
+- CIDR manifest includes all workload/sandbox VPCs and passes overlap tests.
+- Subnets derive from actual IPAM-assigned CIDRs.
+- Three-AZ sizing validated against EKS node/pod scale.
+- ADR-NET-001 resolves shared-services connectivity.
+- TGW ownership, explicit association and propagation tested.
+- Prod/non-prod isolation passes in both directions.
+- Payment egress is symmetric, AZ-resilient and default-deny.
+- Resolver/DNS Firewall and forwarding tested.
+- Flow Logs central delivery, encryption, retention and query access tested.
+- DR routes and failover/failback rehearsed.
+- Static validation runs without AWS credentials; future plan/apply is separately approved.
+
+**Status:** network implementation contract, Terraform patterns and acceptance criteria documented. No IPAM pools, VPCs, subnets, TGWs, RAM shares, firewalls, Resolver endpoints, routes or Flow Logs have been deployed or changed.
+
+### 19.17 Primary references
+
+- [AWS VPC IPAM overview](https://docs.aws.amazon.com/vpc/latest/ipam/what-it-is-ipam.html)
+- [Terraform AWS provider — VPC with IPAM](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc)
+- [AWS Transit Gateway association and propagation](https://docs.aws.amazon.com/vpc/latest/tgw/how-transit-gateways-work.html)
+- [AWS Prescriptive Guidance — centralized TGW inspection](https://docs.aws.amazon.com/prescriptive-guidance/latest/robust-network-design-control-tower/transit-gateway.html)
+- [AWS Network Firewall — asymmetric routing](https://docs.aws.amazon.com/network-firewall/latest/developerguide/asymmetric-routing.html)
+- [Route 53 Resolver DNS Firewall](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resolver-dns-firewall-vpc-protections.html)
+- [Terraform AWS provider — VPC Flow Logs](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/flow_log)
+- [AWS RAM resource sharing](https://docs.aws.amazon.com/ram/latest/userguide/working-with-sharing.html)
