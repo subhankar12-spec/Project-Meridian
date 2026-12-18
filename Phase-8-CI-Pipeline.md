@@ -1083,7 +1083,8 @@ Phase 9 will define Helm/Kubernetes manifests, namespaces, resource limits, Conf
 - *Production AWS Platform Blueprint: Infra and DevOps for a 10M-User Commerce Company*, Section 9 – “Repositories and CI”, PDF pages 56–61: repository layout, branch protection, GitHub OIDC, reusable workflows, ARC/Graviton runners, ECR build, Syft, Cosign, digest promotion and GitOps PR hand-off.
 - Blueprint Section 8.5 – Supply-chain security, PDF page 53: ECR scanning, Cosign signatures, SBOM attestation and admission verification context.
 - Blueprint Section 5 – Terraform at scale, PDF pages 30–36: repository and CI infrastructure conventions; Phase 4 remains the infrastructure-pipeline reference.
-- `Instruction.txt`: authoritative 18-phase roadmap and project governance rules.
+- `README.md`: repository navigation, scope and documentation roadmap.
+- `Phase-15-End-to-End-Implementation-Roadmap.md`: the 18-phase sequence and end-to-end delivery gates.
 - `Phase-7-Containerisation.md`: approved image/Dockerfile/ECR hand-off and unresolved payment registry boundary.
 
 ### Current external technical references
