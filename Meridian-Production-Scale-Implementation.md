@@ -7072,6 +7072,223 @@ Integration validation in a dedicated non-production account (future work, not p
 
 ---
 
+### 23.12 OpenTelemetry Collector deployment and telemetry failure handling
+
+The collector is a production service, not a sidecar that can be ignored. Use the OpenTelemetry Collector distribution approved by the platform team, pin its image by digest, and split collection responsibilities between node-local agents and regional gateways. Agents collect local pod/node telemetry; gateways perform tail sampling, batching and export to the approved backends. Do not send every raw trace to every backend.
+
+Illustrative gateway configuration (validate component availability against the exact pinned Collector distribution; this is a configuration pattern, not a ready-made deployment):
+
+~~~yaml
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 75
+    spike_limit_percentage: 15
+  filter/drop-health:
+    error_mode: ignore
+    traces:
+      span:
+        - 'attributes["http.route"] == "/health"'
+        - 'attributes["http.route"] == "/ready"'
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 50000
+    expected_new_traces_per_sec: 2000
+    policies:
+      - name: retain-errors
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: retain-slow
+        type: latency
+        latency:
+          threshold_ms: 1000
+      - name: baseline
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 5
+  batch:
+    send_batch_size: 8192
+    timeout: 5s
+
+exporters:
+  otlp/tempo:
+    endpoint: tempo-gateway.observability.svc:4317
+    tls:
+      insecure: false
+  prometheusremotewrite/amp:
+    endpoint: https://aps-workspaces.us-east-1.amazonaws.com/workspaces/REPLACE/api/v1/remote_write
+    auth:
+      authenticator: sigv4auth
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/drop-health, tail_sampling, batch]
+      exporters: [otlp/tempo]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [prometheusremotewrite/amp]
+~~~
+
+The sample intentionally omits the SigV4 authenticator extension declaration, IAM role binding, TLS CA configuration, exporter retry/queue tuning and the exact supported component versions. Add these from the pinned Collector distribution and deployment chart. The sample also assumes a gateway topology in which all spans for one trace reach the same tail-sampling decision point; load balancing must use trace-aware routing, otherwise partial traces can be sampled inconsistently.
+
+**Capacity and failure behavior**
+- Size memory using measured span rate, average span size, tail-sampling decision window and expected trace fan-out. A collector restart can lose in-memory tail-sampling state.
+- Use persistent sending queues only where the selected exporter and deployment model support durable storage; document queue storage, disk capacity and replay behavior.
+- Monitor receiver accepted/refused spans, exporter sent/failed spans, queue size/capacity, memory limiter events, CPU, restarts and end-to-end telemetry freshness.
+- A telemetry backend outage must not block customer requests. SDKs and collectors use bounded queues/timeouts; drop behavior is observable and documented.
+- Keep audit/security logs on their required durable path. Trace sampling and metric relabeling must never suppress security evidence.
+- Test collector rollout, gateway loss, AMP throttling, Tempo unavailability, queue saturation and recovery replay.
+
+### 23.13 Prometheus recording rules and alert examples
+
+The following rule examples complement the SLI definitions. They are illustrative: align metric names, labels and query windows with the actual instrumentation contract and test each expression with fixture data before paging.
+
+~~~yaml
+groups:
+  - name: meridian-platform-alerts
+    interval: 30s
+    rules:
+      - alert: CheckoutHighErrorRate
+        expr: |
+          sum(rate(http_server_requests_total{service="checkout",status_class="5xx"}[5m]))
+          /
+          clamp_min(sum(rate(http_server_requests_total{service="checkout"}[5m])), 1)
+          > 0.02
+        for: 5m
+        labels:
+          severity: page
+          service: checkout
+          tier: "0"
+          squad: commerce
+        annotations:
+          summary: "Checkout 5xx rate exceeds 2%"
+          runbook_url: "https://REPLACE_WITH_APPROVED_RUNBOOK"
+
+      - alert: AuroraConnectionPressure
+        expr: |
+          aws_rds_database_connections_average
+          / clamp_min(aws_rds_maximum_used_transaction_ids, 1)
+          > 0.80
+        for: 10m
+        labels:
+          severity: ticket
+          service: orders
+          tier: "0"
+          squad: commerce
+        annotations:
+          summary: "Aurora connection pressure requires investigation"
+
+      - alert: KafkaConsumerLagGrowing
+        expr: |
+          sum by (cluster, topic, consumergroup) (kafka_consumergroup_lag)
+          > 10000
+        for: 10m
+        labels:
+          severity: page
+          service: order-events
+          tier: "0"
+          squad: commerce
+        annotations:
+          summary: "Order event consumer lag exceeds the configured threshold"
+~~~
+
+The Aurora example above is a placeholder ratio and must not be used as a production alert: the numerator and denominator are not guaranteed to be compatible metrics. Replace it with a real connection-limit metric or a documented connection budget (connections / approved max_connections). Keep this explicit to prevent a copied example from silently generating meaningless alerts.
+
+For AMP Alertmanager, note that Amazon Managed Service for Prometheus currently supports Amazon SNS as the Alertmanager receiver and routes to SNS topics in the same account. If the incident platform is in another account, use an approved SNS-to-event integration or a separately operated Alertmanager; do not assume arbitrary webhook receivers are supported. See [AMP Alertmanager documentation](https://docs.aws.amazon.com/prometheus/latest/userguide/AMP-alert-manager.html).
+
+### 23.14 Telemetry cardinality, retention and access governance
+
+The blueprint's approximately 12 million active series is a planning envelope, not a target to consume. Establish a per-team budget and alert before the account/workspace limit or cost threshold is reached.
+
+- Ban unbounded labels such as user ID, order ID, email, session ID, raw URL, exception message and SQL text from metric dimensions.
+- Normalize paths to route templates; use bounded status classes and error codes.
+- Keep high-cardinality identifiers in traces/logs under privacy-approved controls, not Prometheus labels.
+- Require service owner, environment, Region, tier and squad labels with controlled values.
+- Review top series by metric and label before onboarding a service and after each major release.
+- Use recording rules for frequently queried aggregations; avoid dashboards that repeatedly scan huge raw series.
+- Define metric retention and downsampling/export separately from log and trace retention.
+- Restrict query access to sensitive log groups, trace attributes and payment operational telemetry through SSO groups and audited roles.
+- Test deletion/retention behavior against legal hold and incident evidence requirements before applying lifecycle policies.
+
+### 23.15 FinOps implementation — cost allocation and showback
+
+FinOps is a continuous engineering control. The blueprint's cost figures are planning estimates, not a verified AWS quote or a committed budget. Establish the measurement pipeline before setting hard per-squad chargeback targets.
+
+**Implementation sequence**
+1. Define mandatory cost-allocation tags and controlled values: `meridian:environment`, `meridian:owner`, `meridian:squad`, `meridian:service`, `meridian:data-class`, `meridian:cost-center`.
+2. Enable Cost and Usage Reports (CUR 2.0) or the current approved Data Exports format in the payer/management account, delivered to a dedicated encrypted S3 bucket.
+3. Apply bucket ownership, KMS key policy, versioning, lifecycle and access controls; restrict raw billing data to FinOps and finance roles.
+4. Catalog the billing dataset in Glue and query it with Athena. Partition by billing period and use columnar formats where supported to control scan cost.
+5. Join CUR line items to the account/OU/service inventory and tag dictionary. Keep unallocated/shared spend visible; do not silently distribute it.
+6. Publish daily account/service/squad showback, monthly budget/forecast variance and unit economics such as cost per completed order.
+7. Reconcile monthly totals to the AWS billing console/invoice before distributing reports.
+8. Review savings plans/reservations, Graviton utilization, idle EBS/IPs/load balancers, NAT/data transfer, log ingestion, AMP series, OpenSearch hot storage and MSK broker utilization.
+9. Every optimization includes owner, expected savings, operational risk, rollback and measured result.
+
+**Allocation model**
+- Direct costs: attribute to the tagged account/resource/service where possible.
+- Shared platform costs: allocate by a published driver (cluster requests, runner minutes, telemetry ingestion, network bytes or agreed headcount) and retain the driver data.
+- Unallocated costs: report as unallocated with an owner and remediation deadline.
+- Credits, refunds, taxes and support fees: report separately; do not hide them in service unit costs.
+- Data transfer and shared network inspection: show as a platform/shared line item with a transparent allocation formula.
+
+**Budgets and anomaly response**
+- Set account and workload budgets using approved forecast and variance thresholds, not arbitrary blanket shutdowns.
+- Configure AWS Budgets notifications and Cost Anomaly Detection to finance/platform recipients.
+- A budget alarm must create an investigation and owner assignment; it must not automatically terminate production capacity.
+- Define a break-glass path for emergency scaling during Black Friday or incident recovery.
+- Track forecast error, untagged spend, unallocated shared spend, cost per order and cost of telemetry per service.
+
+**Cost evidence gate**
+A monthly FinOps record contains CUR delivery freshness, reconciliation result, tag coverage, unallocated percentage, top five variances, forecast, unit-cost trend, optimization decisions and named owners. A dashboard without reconciled source data is not financial control evidence.
+
+### 23.16 Compliance control and evidence register
+
+This blueprint is not a compliance certification. The platform should provide technical controls and repeatable evidence, while the compliance/security owner determines applicability, control interpretation, audit period and retention.
+
+| Control domain | Platform implementation evidence | Owner / review |
+|---|---|---|
+| Account governance | Organizations/Control Tower account inventory, SCPs, account vending logs, CloudTrail org trail | Cloud platform; quarterly |
+| Identity and access | IAM Identity Center assignments, role trust reviews, access analyzer findings, access recertification | Security; quarterly |
+| Network segmentation | IPAM allocation, TGW route tables, firewall policy, Reachability Analyzer and negative connectivity tests | Network/security; quarterly |
+| Encryption and key control | KMS key inventory, key policies, rotation status, decrypt audit events | Security/data owners; quarterly |
+| Vulnerability management | ECR scan reports, dependency/SAST findings, exception expiry and remediation SLA | Product security; per release/monthly |
+| Artifact integrity | SBOM, signed image digest, provenance, admission decision and policy test report | Platform security; per release |
+| Data protection | Classification, retention, backup jobs, Vault Lock state, restore test and deletion evidence | Data owner/compliance; monthly/quarterly |
+| PCI scope | Payments account boundary, payment-flow data map, access review, segmentation test, key management and evidence of restricted logs | PCI owner/QSA; per audit plan |
+| Privacy | Data inventory, purpose/retention, subject request workflow, masking, access logs and deletion evidence | Privacy owner; per policy |
+| Incident response | Incident timeline, alert delivery tests, access to evidence, postmortem and corrective actions | SRE/security; per incident |
+| Change management | PR approvals, CODEOWNERS, immutable workflow refs, plan/apply separation and deployment audit | Engineering governance; per change |
+| Resilience | Backup restore evidence, measured RPO/RTO, failover/failback exercise and remediation | SRE/business continuity; quarterly |
+
+Keep evidence in a restricted, tamper-evident repository with an index containing control ID, evidence owner, collection date, system/environment, retention, reviewer and source link. Avoid copying secrets, personal data or full payment records into audit evidence. Evidence collection should be automated where practical, but an automated green status is not a substitute for control-owner review.
+
+### 23.17 Operational game-days and service ownership completion gate
+
+Before a service is accepted into production:
+- the squad owns the service, dashboard, SLO, alert, runbook, on-call and cost;
+- the service has passed load tests at expected and event peak, including dependency saturation and recovery;
+- a release rollback and schema compatibility drill has been completed;
+- dependency outage, pod eviction, node replacement, AZ loss and telemetry-backend outage have been tested;
+- the team has demonstrated a page acknowledgement, escalation, mitigation and customer communication;
+- backup restore and regional recovery evidence exists for the data tier;
+- security negative tests prove cross-squad and cross-account access is denied;
+- all temporary exceptions have an owner and expiry.
+
+A service is not production-ready because its deployment is green. It is ready when its owners can detect failure, explain impact, mitigate safely, recover data and demonstrate evidence.
+
 ## 24. Final blueprint audit: coverage, discrepancies and completion gates
 
 > **Reading note:** Section 24 is a dated audit snapshot. Use Sections 25–26 and the current completion gates for later additions. Status rows below describe the audit snapshot, not an automatically refreshed live status.
