@@ -193,10 +193,10 @@ TGW route domains are split into rt-prod-apps, rt-prod-payments, rt-data, rt-non
 ~~~yaml
 route_domains:
   rt-prod-apps:
-    attachments: [prod-apps]
+    attachments: [prod-apps, platform-prod]
     default_route: network-hub-inspection
     allowed_flows:
-      - {to: shared-services, purpose: platform-control}
+      - {to: platform-prod, purpose: platform-control}
       - {to: data-lake, purpose: approved-analytics-export}
       - {to: prod-payments, purpose: payment-api-only, enforcement: [explicit-route, firewall, security-group, app-auth]}
   rt-prod-payments:
@@ -210,11 +210,14 @@ route_domains:
     allowed_flows:
       - {from: prod-apps, purpose: approved-analytics-export}
   rt-nonprod:
-    attachments: [dev, staging, perf]
+    attachments: [dev, staging, perf, platform-nonprod]
     default_route: network-hub-inspection
-  rt-shared:
-    attachments: [shared-services, network-hub]
-    purpose: inspection-dns-controlled-egress
+  rt-inspection:
+    attachments: [inspection-vpc]
+    purpose: stateful-central-egress-inspection
+  rt-network-services:
+    attachments: [network-hub]
+    purpose: resolver-and-network-operations-only
 ~~~
 
 A TGW route table is not a firewall. Implement explicit associations, propagations and static routes. Add reachability tests proving prod/non-prod isolation and no broad payment access. Payments egress uses central Network Firewall domain allowlist for processor/fraud provider and default-deny internet. Other workloads use per-AZ NAT plus S3/ECR/STS/Secrets Manager/CloudWatch endpoints. Resolver endpoints/rules live in network-hub. CloudFront/WAF fronts private ALBs; no public pod/node IPs.
