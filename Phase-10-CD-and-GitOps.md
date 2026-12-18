@@ -1284,7 +1284,6 @@ Phase 10 documents the Meridian CD/GitOps model from the approved GitOps pull re
 - `Phase-15-End-to-End-Implementation-Roadmap.md` – the 18-phase sequence and end-to-end delivery gates.
 - `Phase-8-CI-Pipeline.md` – immutable digest, SBOM/signature and GitOps PR hand-off.
 - `Phase-9-Application-Deployment-Architecture.md` – golden-path chart, service values, namespaces and runtime contract.
-- `AWS-Corporate-Project-Master-Progress-Tracker.md` – phase status and open decisions.
 
 ### Official technical references
 
