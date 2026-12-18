@@ -6384,6 +6384,176 @@ Define alerts from service SLOs and measured baselines, not generic CPU threshol
 - Do not use production snapshots to seed developer environments without an approved de-identification pipeline.
 - Break-glass DBA access is time-bound, approved, recorded and reviewed.
 
+### 22.17.1 Data-service implementation sequence and account boundaries
+
+The data platform is not one shared database estate. Each data service belongs to a workload account and has an explicit owner, data classification, network boundary, encryption key, backup policy and recovery procedure. The payments data path remains in the payments account. Shared-services may host central telemetry and artifact services, but it must not become a shortcut around payment data isolation.
+
+**Implementation order for each data service**
+
+1. Approve the data owner, classification, residency, retention, RPO/RTO and deletion policy.
+2. Create account-local KMS keys and key policies. Separate encryption administrators from data operators.
+3. Create private subnets/security groups and VPC endpoints required by the service. Prove no public route or unintended TGW path exists.
+4. Create the managed service using a version-pinned Terraform module and account-local state.
+5. Configure authentication and authorization before application onboarding. Prefer IAM/database authentication where supported; otherwise use Secrets Manager and tested rotation.
+6. Create service-specific tables, schemas, topics, indexes and lifecycle policies. Use migration jobs and infrastructure PRs, not manual console changes.
+7. Add service dashboards, alerts, audit logs, backup policy and cross-Region replication.
+8. Run functional, authorization-negative, load, restore and failover tests in a disposable environment.
+9. Record acceptance evidence and hand ownership to the service squad plus platform/SRE.
+
+A module output is not an application contract. The service team must document connection endpoints, TLS requirements, credentials/identity, timeouts, retry behavior, schema compatibility, data ownership, and failure behavior.
+
+**Recommended state ownership**
+
+| State boundary | Owns | Must not own |
+|---|---|---|
+| Account/network | VPC, private subnets, routes, endpoints, security groups | DB schemas or application users |
+| Data foundation | Aurora/DynamoDB/Valkey/MSK/OpenSearch resources, KMS integration, service-level monitoring | Kubernetes workload releases |
+| Data access | IAM roles/policies, database grants, topic ACLs, collection access | Broad account administrator permissions |
+| Application schema | Versioned migrations, indexes and table access patterns | Shared network or KMS keys |
+| Backup/recovery | Backup plans, vault copies, restore automation and evidence | Routine application release lifecycle |
+
+Do not force all resources into one state because they share a product name. Separate states where ownership, blast radius, lifecycle or provider bootstrap differs.
+
+### 22.17.2 DynamoDB access patterns, idempotency and global-table safety
+
+The blueprint uses DynamoDB for high-volume key-value access and global-table replication. Design tables from access patterns, not from a relational entity diagram. Before writing Terraform, list every query the service needs, its partition key, sort key, expected item size, write/read rate, TTL behavior and consistency requirement.
+
+Example access-pattern record for an order-status table:
+
+| Access pattern | Key design | Consistency / behavior |
+|---|---|---|
+| Read order by ID | PK = ORDER#<orderId>, SK = META | Strongly consistent local read when immediate confirmation is required |
+| List order events | PK = ORDER#<orderId>, SK = EVENT#<timestamp>#<eventId> | Query by order partition; paginate |
+| Find customer orders | GSI1PK = CUSTOMER#<customerId>, GSI1SK = CREATED#<timestamp>#<orderId> | Eventual GSI read; do not use for payment authorization |
+| Idempotency lookup | PK = IDEMPOTENCY#<clientKey>, SK = REQUEST | Conditional put; retain beyond retry window |
+| Expire temporary workflow state | TTL attribute = expiresAt | TTL is asynchronous cleanup, not a correctness timer |
+
+Use conditional writes for idempotency and state transitions. A request with the same idempotency key and same payload returns the stored result; a reused key with a different payload is rejected. Store a payload hash and result reference, not sensitive request contents. TTL cleanup is eventually processed; application logic must check expiresAt itself.
+
+**Global-table design warning:** the blueprint's two-Region pattern is not proof that every table can safely accept concurrent writes in both Regions. DynamoDB MREC replicates asynchronously and uses last-writer-wins conflict resolution at item level; concurrent changes to one item can overwrite one another. MREC is suitable only when the application can tolerate that behavior or enforces single-Region write ownership per entity. If the business requires stronger cross-Region consistency, evaluate MRSC's three-Region/witness requirements and latency/cost implications as a separate architecture decision; do not silently assume MRSC fits the two-Region Meridian topology. See [AWS global-table consistency modes](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/V2globaltables_HowItWorks.html) and [MREC design guidance](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-global-table-design.html).
+
+For the active-passive blueprint, route writes for an entity to one designated writer Region. Keep the writer Region in a durable control-plane configuration and include a failover epoch/fencing token in state transitions where duplicate writers could cause business harm. The failover runbook must explicitly transfer writer ownership; a DNS change alone is not a data consistency mechanism.
+
+Illustrative Terraform contract (module interface; verify exact AWS provider schema and module implementation before use):
+
+~~~hcl
+module "orders_table" {
+  source = "git::https://github.com/meridian/infra-modules.git//dynamodb-global-table?ref=REVIEWED_MODULE_TAG"
+
+  name                       = "orders"
+  billing_mode               = "PAY_PER_REQUEST"
+  hash_key                   = "PK"
+  range_key                  = "SK"
+  point_in_time_recovery     = true
+  deletion_protection        = true
+  server_side_encryption_key = aws_kms_key.orders_dynamodb.arn
+  replicas                   = ["us-east-1", "us-west-2"]
+  ttl_attribute              = "expiresAt"
+  stream_enabled             = true
+  stream_view_type           = "NEW_AND_OLD_IMAGES"
+}
+~~~
+
+Do not enable streams, TTL or GSIs without documenting their consumer and cost. For each GSI, model the write amplification and hot-key risk. Use on-demand capacity during uncertain early traffic, then evaluate provisioned capacity with autoscaling only after workload data exists. Alarm on throttled requests, consumed capacity, system errors, conditional-check failures and replication latency.
+
+### 22.17.3 MSK event contract, outbox and replay safety
+
+Kafka is an event log, not a distributed transaction manager. The producer must not commit a database order and then publish an event in a separate unprotected step: a crash between those operations creates missing or duplicate events.
+
+Use the transactional outbox pattern:
+1. In one Aurora transaction, update the business record and insert an outbox row with a globally unique event ID, aggregate ID, aggregate version, event type and schema version.
+2. A CDC publisher reads committed outbox rows and publishes to the approved MSK topic.
+3. The consumer stores the processed event ID (or aggregate version) with its own state change in one transaction.
+4. Duplicate deliveries are harmless because the consumer checks the event ID/sequence before applying side effects.
+5. Outbox rows are retained until the publisher's confirmed progress and retention policy allow cleanup.
+
+Do not claim end-to-end exactly-once delivery across Aurora, Kafka, consumers and external APIs. Design for at-least-once delivery with idempotent processing. Kafka producer idempotence and transactions improve Kafka-side guarantees, but they do not make an external payment API part of the same atomic transaction.
+
+**Topic contract**
+
+| Setting | Design rule |
+|---|---|
+| Partition key | Aggregate ID (for example orderId) to preserve per-order ordering |
+| Replication factor | 3 across AZs for production topics |
+| min.insync.replicas | 2 for critical topics; producer acks=all |
+| Retention | Business/replay requirement, not an arbitrary default |
+| Schema | Versioned Avro/Protobuf/JSON Schema with compatibility checks |
+| ACL | Service-specific topic read/write identity; no shared superuser |
+| Consumer group | Stable service identity; monitor lag and rebalance churn |
+| PII | Avoid sensitive payloads; use references to controlled data stores |
+
+Illustrative topic configuration (apply through the approved Kafka administration path and verify broker-version support):
+
+~~~properties
+cleanup.policy=delete
+retention.ms=604800000
+min.insync.replicas=2
+max.message.bytes=1048576
+unclean.leader.election.enable=false
+~~~
+
+Producer configuration should use idempotence, acks=all, bounded retries and delivery timeout. Consumer handlers must commit offsets only after durable side effects are committed. For long-running handlers, pause/resume partitions and bound in-flight work; do not let a single poison message block a partition forever. Send invalid messages to a controlled DLQ with original topic/partition/offset, schema version and failure reason, while excluding secrets and personal data.
+
+**Cross-Region MSK Replicator is asynchronous.** Replicated topics do not guarantee that a consumer's exact offset or every in-flight record has arrived at the target Region at failover time. Use stable event IDs and aggregate versions, measure replication lag, define replay windows and reconcile duplicates/gaps after promotion. The failover procedure must switch producer and consumer ownership and prevent both Regions from executing the same business side effects.
+
+### 22.17.4 Valkey and OpenSearch correctness boundaries
+
+**Valkey**
+- Cache-aside is the default: read cache, fetch source of truth on miss, populate with a bounded TTL.
+- Invalidate or version cache entries after committed writes. Do not treat cache eviction as data loss.
+- Use TTL jitter to avoid synchronized expiration and stampedes.
+- Protect hot keys with request coalescing, bounded concurrency and fallback behavior.
+- Use separate key prefixes and ACL identities by service; no shared unrestricted default user.
+- Do not store payment secrets or authoritative order state only in cache.
+- For session/cart Global Datastore, define conflict and session ownership behavior; test replication lag and stale reads before regional promotion.
+- Capacity planning includes memory fragmentation, replicas, failover overhead and reserved headroom—not just logical dataset size.
+
+**OpenSearch**
+- Treat search indexes as derived data. Aurora/DynamoDB/event streams remain the authoritative source.
+- Use deterministic document IDs and version/sequence controls so replay is idempotent.
+- Define index templates, shard/replica counts, refresh interval and rollover/retention based on measured data volume and query patterns.
+- Prefer alias-based reindex: build new versioned index, backfill, dual-write or replay changes, compare counts/sample queries, atomically switch read alias, retain old index for rollback.
+- Do not perform destructive in-place mapping changes. A field type change generally requires a new index and reindex.
+- Protect domain access with IAM/SAML/approved fine-grained access controls and private network policy.
+- Snapshot to S3 and test restores; cross-Region replication or a replicated snapshot bucket does not replace a restore drill.
+
+### 22.17.5 Data-service acceptance tests and evidence
+
+For each database, stream, cache and search domain, test both successful behavior and the failure boundary.
+
+| Test | Expected result | Evidence |
+|---|---|---|
+| Unapproved namespace connects to Aurora | Denied at network and database authorization layers | Security-group review, DB audit and negative connection result |
+| Runtime DB role attempts DDL or DELETE | Denied unless explicitly approved for that service | SQL test output and grants snapshot |
+| Expired/rotated DB credential | New credential works; old credential rejected after overlap | Rotation log and authentication evidence |
+| Duplicate order command | One business order; repeated request returns same result | Idempotency record and integration test |
+| Concurrent state transition | Conditional write prevents invalid transition | Test report and conditional-failure metric |
+| MREC simultaneous write conflict | Behavior matches documented single-writer policy; conflict surfaced/reconciled | Conflict simulation and audit record |
+| Kafka duplicate event | Consumer side effect occurs once | Processed-event ledger and consumer test |
+| Kafka poison event | Bounded retry, DLQ evidence, partition continues safely | DLQ sample without sensitive data |
+| MSK Region replication lag | Alert fires before RPO is breached | Lag metric and alert test |
+| Valkey eviction/outage | Source-of-truth fallback preserves correctness | Cache-failure test |
+| OpenSearch rebuild | New index reconciles before alias switch | Document-count/query comparison |
+| Backup restore | Restored data passes integrity and application checks | Restore report and measured RTO/RPO |
+
+A test is complete only when the expected result, observed result, timestamp, environment, commit/module version, evidence location and owner are recorded.
+
+### 22.17.6 Data privacy and regulated-data handling
+
+Classify fields before they enter logs, Kafka events, search documents, caches or analytics. Use tokenization or opaque references for payment data; do not copy cardholder data into generic logs, traces, search indexes or data lake raw zones. Data minimization is stronger than trying to redact every downstream copy.
+
+For each data class, define:
+- allowed storage services and Regions;
+- encryption key owner and authorized decrypt principals;
+- access approval and audit requirements;
+- retention, deletion and legal-hold rules;
+- backup retention and deletion semantics;
+- masking/tokenization requirements for nonproduction;
+- subject-access and deletion workflow where applicable;
+- evidence required for PCI DSS, privacy and SOC 2 control testing.
+
+The platform team supplies controls and evidence; the data owner and compliance/security functions approve classification and retention. This guide is not a compliance attestation.
+
 ### 22.18 No-deploy validation and acceptance criteria
 
 Static validation (no AWS credentials):
