@@ -43,6 +43,10 @@ Project Meridian is a reference architecture and learning blueprint for designin
 4. Keep implementation evidence separate from design statements: link pull requests, test reports, load results, security reviews, restore exercises and cost measurements.
 5. Resolve cross-phase decisions in a single ADR register before implementing conflicting alternatives.
 
+## Production-scale implementation reference
+
+The [Meridian Production-Scale AWS Implementation](Meridian-Production-Scale-Implementation.md) is the no-deploy, implementation-level companion to the PDF. It preserves the target multi-account, two-Region, EKS, data, CI/CD, GitOps, observability and DR scale. It is not a Kind demo. It contains configuration patterns and static validation guidance; no AWS resources are created and production readiness is not claimed.
+
 ## Practical implementation scope
 
 This repository intentionally keeps implementation guidance inside the existing Markdown phase files. It does not require a new Terraform monorepo, a separate application repository or a large collection of generated manifests to begin learning.
