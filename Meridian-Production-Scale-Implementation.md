@@ -5232,6 +5232,112 @@ Artifact gate:
 
 Admission policy verifies approved signer/identity and provenance before allowing production images. Test valid and deliberately unsigned/untrusted images in staging before production enforcement.
 
+#### Admission-time image trust enforcement — proposed Kyverno/Cosign pattern
+
+Section 21.6 says production admission must verify signatures and provenance. This subsection makes that control concrete. The blueprint does not mandate a policy engine or signing technology, so this is a **proposed implementation choice**, not a source-PDF requirement: use Kyverno ImageValidatingPolicy with Cosign keyless signatures for the Meridian GitHub Actions release workflow. Record the choice in an ADR before implementation. If the organization selects AWS Signer/Notation or another verifier instead, replace this policy and its tests rather than running two competing trust standards.
+
+Kyverno's current documentation describes ImageValidatingPolicy as its image-signature and attestation policy type, while the older ClusterPolicy type is marked deprecated. Pin a supported Kyverno release and validate the policy against that release's installed CRD before promotion. References: [Kyverno ImageValidatingPolicy](https://kyverno.io/docs/policy-types/image-validating-policy/) and [Kyverno migration guidance](https://kyverno.io/docs/guides/migration-to-cel/).
+
+**What admission must prove**
+
+1. The image is from an approved Meridian ECR repository.
+2. The image is referenced by digest, not a mutable tag.
+3. The image has a valid signature from the exact protected GitHub Actions release workflow for that service.
+4. A signed SLSA provenance attestation exists and verifies under the trusted signer.
+5. If any check fails, the production admission request is denied after the policy has passed its staged rollout gates.
+
+A valid signature proves that an accepted identity signed the artifact; it does not prove the source was reviewed, the workflow was safe, the image passed vulnerability policy, or the runtime is secure. Those controls remain separate gates in CI and runtime operations.
+
+**Illustrative policy file:** platform-addons/kyverno/policies/verify-meridian-release-images.yaml
+
+The example is scoped to the orders ECR repository in both production Regions. Add other services through reviewed policy data or generated policies; do not broaden the registry pattern to every image in every account. The workflow subject is an example and must exactly match the signing certificate identity produced by the pinned Cosign/GitHub Actions workflow.
+
+```yaml
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: verify-orders-release-images
+spec:
+  validationActions:
+    - Audit
+  failurePolicy: Fail
+  webhookConfiguration:
+    timeoutSeconds: 15
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "statefulsets", "daemonsets"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs", "cronjobs"]
+  matchImageReferences:
+    - glob: "123456789012.dkr.ecr.us-east-1.amazonaws.com/orders*"
+    - glob: "123456789012.dkr.ecr.us-west-2.amazonaws.com/orders*"
+  attestors:
+    - name: ordersRelease
+      cosign:
+        keyless:
+          identities:
+            - issuer: "https://token.actions.githubusercontent.com"
+              subject: "https://github.com/meridian/orders/.github/workflows/release.yml@refs/heads/main"
+          ctlog:
+            url: "https://rekor.sigstore.dev"
+  attestations:
+    - name: ordersProvenance
+      intoto:
+        type: "https://slsa.dev/provenance/v1"
+  validations:
+    - expression: >-
+        images.containers.map(image,
+          verifyImageSignatures(image, [attestors.ordersRelease])
+        ).all(result, result > 0)
+      message: "Every orders image must have a valid signature from the approved release workflow."
+    - expression: >-
+        images.containers.map(image,
+          verifyAttestationSignatures(
+            image,
+            attestations.ordersProvenance,
+            [attestors.ordersRelease]
+          )
+        ).all(result, result > 0)
+      message: "Every orders image must have a verifiable SLSA provenance attestation."
+```
+
+This policy is deliberately introduced in Audit mode. After positive and negative tests pass in a disposable staging cluster, review policy reports and webhook latency, then change the enforcement action to Deny through a separate reviewed promotion. The sample does not yet evaluate individual provenance predicate fields such as source repository, source commit, builder identity or build invocation. Add those CEL conditions only after the exact attestation schema emitted by CI is fixed and captured as a versioned test fixture. Do not claim provenance is trustworthy merely because an attestation object exists.
+
+**Important implementation details**
+
+- Replace the account ID and exact workflow identity with approved values. For payments, use a separate policy, payment ECR account and payment release identity; do not reuse the non-payment role or signer identity.
+- Verify the actual Cosign certificate subject and issuer from a test signature. GitHub OIDC subject formats and workflow identity details must be observed, not guessed.
+- The ECR registry must be reachable by the Kyverno verification components. Configure the supported AWS registry credential provider/permissions for the pinned Kyverno release; do not place a static ECR password in the policy or Git.
+- Kyverno's admission webhook becomes a production dependency. Run multiple replicas across AZs, use a disruption budget and resource requests, monitor request latency/error metrics, and test ECR/Sigstore network failures. With fail-closed behavior, a verifier outage can block new pod/controller admissions; existing running pods continue, but rescheduling and scaling may be affected.
+- Start in Audit mode, then enforce only after webhook availability, signature lookup, registry authentication, cache behavior, policy coverage and exception handling have been tested. Never use a broad namespace or registry exclusion to make a failed rollout appear healthy.
+- Policy exceptions must be time-bound, owner-approved, narrowly scoped and audited. They must not become a permanent bypass for a service or namespace.
+
+**Required negative and positive tests**
+
+| Test fixture | Expected result |
+|---|---|
+| Orders image with approved digest, workflow signature and valid provenance | Allowed |
+| Same image digest with no signature | Denied after enforcement |
+| Image signed by a different GitHub repository/workflow | Denied |
+| Image signed by an untrusted issuer | Denied |
+| Image with a signature but no provenance attestation | Denied |
+| Image with malformed or unverifiable provenance | Denied |
+| Tag-only image reference | Rejected by the digest policy/verification configuration |
+| Non-payment workload attempts to use a payments ECR repository | Denied by repository and identity boundary |
+| Kyverno cannot reach ECR or transparency-log dependency | Admission failure is observable; no silent fail-open |
+| Approved, time-bound exception | Only the named workload is exempt; expiry and owner are visible |
+
+Use version-pinned Kyverno CLI tests with positive and negative resource fixtures, then repeat the same cases against a disposable EKS cluster with the real ECR registry, signer and admission webhook. A YAML parse or successful policy installation is not proof that a signature was checked. Retain policy test output, admission decisions, policy reports, webhook latency/error graphs and the exact image digest as release evidence.
+
 ECR strategy:
 - One repository per service, immutable release tags and lifecycle rules retaining deployed digests and attestations.
 - Replicate images from us-east-1 to us-west-2; verify completion before DR promotion.
