@@ -908,3 +908,12 @@ The final rule is simple: **a green pipeline is not a production acceptance.** P
 - Phase 16: Production Troubleshooting Wiki.
 
 **End of Phase 17 – final phase of the 18-phase roadmap.**
+
+
+## Wishlist persistence and artifact-platform reconciliation
+
+The wishlist walkthrough introduces a wishlist-owned Aurora PostgreSQL schema/database boundary. Phase 6's Aurora cluster inventory does not yet include wishlist. This walkthrough therefore demonstrates a proposed service/data contract, not approval for an additional production Aurora cluster. Before provisioning, resolve the cluster ownership and isolation choice through the Phase 6 service/database catalogue and ADR process.
+
+The walkthrough describes a multi-platform/ARM64-compatible artifact. The example build command must actually produce the platforms claimed: a command that specifies only `--platform linux/arm64` produces an ARM64 target, not a multi-platform manifest. For a genuine multi-platform image, configure Buildx with the required target list (for example `linux/amd64,linux/arm64`), verify that the builder supports both targets, publish the manifest list, and test pulls/runs on each target architecture. If only ARM64 is intended, narrow the prose to say ARM64-only.
+
+The release evidence must preserve one immutable image digest from CI through the GitOps change and Argo CD deployment. Record source commit, workflow run, build provenance/signature, image digest, chart/config revision, canary result and rollback evidence. A mutable tag alone is not sufficient release identity.
